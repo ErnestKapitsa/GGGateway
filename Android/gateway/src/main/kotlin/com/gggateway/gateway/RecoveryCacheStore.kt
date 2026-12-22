@@ -1,0 +1,317 @@
+package com.gggateway.gateway
+
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.serialization.Serializable
+import kotlinx.serialization.decodeFromString
+import kotlinx.serialization.encodeToString
+import kotlinx.serialization.json.Json
+import java.io.File
+import java.util.concurrent.locks.ReentrantLock
+import kotlin.concurrent.withLock
+
+@Serializable
+enum class RecoveryCacheStatus(val label: String) {
+    GENERATING("生成中"),
+    CONTINUING("后台续跑中"),
+    COMPLETED("已完成"),
+    PARTIAL("部分抢救"),
+    FAILED("失败");
+
+    val isActive: Boolean
+        get() = this == GENERATING || this == CONTINUING
+}
+
+@Serializable
+data class RecoveryCacheEntry(
+    val id: String,
+    val createdAt: Long,
+    val updatedAt: Long,
+    val model: String,
+    val accountLabel: String = "",
+    val status: RecoveryCacheStatus = RecoveryCacheStatus.GENERATING,
+    val disconnected: Boolean = false,
+    val content: String = "",
+    val reasoning: String = "",
+    val errorMessage: String? = null,
+    val locked: Boolean = false,
+) {
+    val contentLength: Int get() = content.length
+    val reasoningLength: Int get() = reasoning.length
+    val hasContent: Boolean get() = content.isNotBlank()
+    val hasReasoning: Boolean get() = reasoning.isNotBlank()
+}
+
+@Serializable
+private data class RecoveryCacheSnapshot(
+    val version: Int = 1,
+    val entries: List<RecoveryCacheEntry> = emptyList(),
+)
+
+class RecoveryCacheStore(
+    private val file: File,
+    val maxSlots: Int = DEFAULT_MAX_SLOTS,
+    private val maxCharsPerEntry: Int = DEFAULT_MAX_CHARS,
+    private val clockMs: () -> Long = System::currentTimeMillis,
+    private val publishIntervalMs: Long = 350L,
+) {
+    companion object {
+        const val DEFAULT_MAX_SLOTS = 10
+        const val DEFAULT_MAX_CHARS = 2 * 1024 * 1024
+        private val codec = Json {
+            ignoreUnknownKeys = true
+            encodeDefaults = true
+            prettyPrint = false
+        }
+    }
+
+    private class ActiveBuffer(
+        var entry: RecoveryCacheEntry,
+        val content: StringBuilder = StringBuilder(),
+        val reasoning: StringBuilder = StringBuilder(),
+        var lastPublishAt: Long = 0L,
+    ) {
+        fun materialize(now: Long): RecoveryCacheEntry {
+            entry = entry.copy(
+                updatedAt = now,
+                content = content.toString(),
+                reasoning = reasoning.toString(),
+            )
+            return entry
+        }
+    }
+
+    private val lock = ReentrantLock()
+    private val active = linkedMapOf<String, ActiveBuffer>()
+    private val finished = mutableListOf<RecoveryCacheEntry>()
+    private val updates = MutableStateFlow<List<RecoveryCacheEntry>>(emptyList())
+    val entries = updates.asStateFlow()
+
+    fun load() {
+        val loaded = runCatching {
+            if (!file.exists()) return@runCatching emptyList()
+            codec.decodeFromString<RecoveryCacheSnapshot>(file.readText(Charsets.UTF_8)).entries
+        }.getOrDefault(emptyList())
+
+        var mutated = false
+        val recovered = loaded.map { item ->
+            if (item.status.isActive) {
+                mutated = true
+                val nextStatus = if (item.hasContent || item.hasReasoning) {
+                    RecoveryCacheStatus.PARTIAL
+                } else {
+                    RecoveryCacheStatus.FAILED
+                }
+                item.copy(
+                    status = nextStatus,
+                    errorMessage = item.errorMessage ?: "应用异常中断，已保留已生成内容。",
+                )
+            } else {
+                item
+            }
+        }
+
+        lock.withLock {
+            finished.clear()
+            finished.addAll(recovered.sortedByDescending { it.updatedAt })
+            trimFinishedLocked()
+            publishLocked()
+            if (mutated) persistLocked()
+        }
+    }
+
+    fun start(id: String, model: String, accountLabel: String = "") {
+        val now = clockMs()
+        lock.withLock {
+            val initial = RecoveryCacheEntry(
+                id = id,
+                createdAt = now,
+                updatedAt = now,
+                model = model,
+                accountLabel = accountLabel,
+                status = RecoveryCacheStatus.GENERATING,
+            )
+            active[id] = ActiveBuffer(initial, lastPublishAt = now)
+            publishLocked()
+        }
+    }
+
+    fun updateAccount(id: String, accountLabel: String) {
+        if (accountLabel.isBlank()) return
+        lock.withLock {
+            val buffer = active[id] ?: return
+            if (buffer.entry.accountLabel != accountLabel) {
+                buffer.entry = buffer.entry.copy(accountLabel = accountLabel)
+                publishLocked()
+            }
+        }
+    }
+
+    fun append(id: String, textDelta: String, thoughtDelta: String) {
+        if (textDelta.isEmpty() && thoughtDelta.isEmpty()) return
+        val now = clockMs()
+        lock.withLock {
+            val buffer = active[id] ?: return
+            if (textDelta.isNotEmpty() && buffer.content.length < maxCharsPerEntry) {
+                val room = maxCharsPerEntry - buffer.content.length
+                buffer.content.append(if (textDelta.length <= room) textDelta else textDelta.substring(0, room))
+            }
+            if (thoughtDelta.isNotEmpty() && buffer.reasoning.length < maxCharsPerEntry) {
+                val room = maxCharsPerEntry - buffer.reasoning.length
+                buffer.reasoning.append(if (thoughtDelta.length <= room) thoughtDelta else thoughtDelta.substring(0, room))
+            }
+            if (now - buffer.lastPublishAt >= publishIntervalMs) {
+                buffer.lastPublishAt = now
+                buffer.materialize(now)
+                publishLocked()
+            }
+        }
+    }
+
+    fun markContinuing(id: String) {
+        val now = clockMs()
+        lock.withLock {
+            val buffer = active[id] ?: return
+            buffer.entry = buffer.entry.copy(
+                status = RecoveryCacheStatus.CONTINUING,
+                disconnected = true,
+            )
+            buffer.lastPublishAt = now
+            buffer.materialize(now)
+            publishLocked()
+        }
+    }
+
+    fun finish(id: String, errorMessage: String? = null) {
+        val now = clockMs()
+        lock.withLock {
+            val buffer = active.remove(id) ?: return
+            val snapshot = buffer.materialize(now)
+            val finalStatus = when {
+                errorMessage.isNullOrBlank() -> RecoveryCacheStatus.COMPLETED
+                snapshot.hasContent || snapshot.hasReasoning -> RecoveryCacheStatus.PARTIAL
+                else -> RecoveryCacheStatus.FAILED
+            }
+            val completed = snapshot.copy(
+                status = finalStatus,
+                errorMessage = errorMessage?.takeIf(String::isNotBlank),
+            )
+            // Skip storing empty failed entries that never disconnected to keep the 10 slots clean.
+            if (completed.status == RecoveryCacheStatus.FAILED && !completed.disconnected && !completed.hasContent && !completed.hasReasoning) {
+                publishLocked()
+                return
+            }
+            finished.removeAll { it.id == id }
+            finished.add(0, completed)
+            trimFinishedLocked()
+            publishLocked()
+            persistLocked()
+        }
+    }
+
+    fun toggleLock(id: String) {
+        lock.withLock {
+            val activeBuf = active[id]
+            if (activeBuf != null) {
+                activeBuf.entry = activeBuf.entry.copy(locked = !activeBuf.entry.locked)
+                publishLocked()
+                return
+            }
+            val idx = finished.indexOfFirst { it.id == id }
+            if (idx >= 0) {
+                finished[idx] = finished[idx].copy(locked = !finished[idx].locked)
+                publishLocked()
+                persistLocked()
+            }
+        }
+    }
+
+    fun delete(id: String) {
+        lock.withLock {
+            val removed = finished.removeAll { it.id == id }
+            if (removed) {
+                publishLocked()
+                persistLocked()
+            }
+        }
+    }
+
+    fun clearUnlocked() {
+        lock.withLock {
+            val removed = finished.removeAll { !it.locked }
+            if (removed) {
+                publishLocked()
+                persistLocked()
+            }
+        }
+    }
+
+    fun clearAll() {
+        lock.withLock {
+            if (finished.isNotEmpty()) {
+                finished.clear()
+                publishLocked()
+                persistLocked()
+            }
+        }
+    }
+
+    fun get(id: String): RecoveryCacheEntry? = lock.withLock {
+        active[id]?.entry ?: finished.firstOrNull { it.id == id }
+    }
+
+    private fun trimFinishedLocked() {
+        val cap = maxSlots.coerceAtLeast(1)
+        while (finished.size > cap) {
+            val evictIndex = finished.indexOfLast { !it.locked }
+            if (evictIndex >= 0) {
+                finished.removeAt(evictIndex)
+            } else {
+                finished.removeAt(finished.lastIndex)
+            }
+        }
+    }
+
+    private fun publishLocked() {
+        val live = active.values.map { it.entry }.sortedByDescending { it.createdAt }
+        val saved = finished.sortedByDescending { it.createdAt }
+        updates.value = live + saved
+    }
+
+    private fun persistLocked() {
+        runCatching {
+            file.parentFile?.mkdirs()
+            val payload = codec.encodeToString(RecoveryCacheSnapshot(entries = finished.toList()))
+            val tmp = File(file.parentFile, "${file.name}.tmp")
+            tmp.writeText(payload, Charsets.UTF_8)
+            if (!tmp.renameTo(file)) {
+                file.writeText(payload, Charsets.UTF_8)
+                tmp.delete()
+            }
+        }
+    }
+}
+
+internal fun extractChunkTextAndThought(chunk: GenerationChunk): Pair<String, String> {
+    if (chunk.parts.isEmpty()) return "" to ""
+    val content = StringBuilder()
+    val thought = StringBuilder()
+    for (part in chunk.parts) {
+        val isThought = part["thought"].boolean == true
+        val text = part["text"].text
+        if (isThought) {
+            if (!text.isNullOrEmpty()) thought.append(text)
+        } else {
+            when {
+                !text.isNullOrEmpty() -> content.append(text)
+                !part["executableCode"]["code"].text.isNullOrEmpty() -> {
+                    content.append("\n```python\n").append(part["executableCode"]["code"].text).append("\n```\n")
+                }
+                !part["codeExecutionResult"]["output"].text.isNullOrEmpty() -> {
+                    content.append("\n```\n").append(part["codeExecutionResult"]["output"].text).append("\n```\n")
+                }
+            }
+        }
+    }
+    return content.toString() to thought.toString()
+}

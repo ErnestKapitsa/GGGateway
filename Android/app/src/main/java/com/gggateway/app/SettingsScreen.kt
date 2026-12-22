@@ -591,6 +591,12 @@ internal fun SettingsSigningRetryScreen(runtime: BridgeRuntime, config: GatewayC
             }
         }
 
+        settingsSection("断线续跑取回", "启用后，客户端断网或切后台时网关会在后台继续收完模型回复，最多保留 10 条到「取回」页以便复制正文。") {
+            ToggleSetting("启用断线续跑取回", config.keepOnDisconnect) { enabled ->
+                save { it.copy(keepOnDisconnect = enabled) }
+            }
+        }
+
         settingsSection("自动重试", "启用后，上游高负载或临时限流时，在输出前用同一账号重试。") {
             ToggleSetting("启用自动重试", config.autoRetry) { enabled ->
                 save { it.copy(autoRetry = enabled) }

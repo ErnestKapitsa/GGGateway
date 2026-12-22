@@ -23,6 +23,7 @@ import com.gggateway.gateway.LogLevel
 import com.gggateway.gateway.ModelQuotaStore
 import com.gggateway.gateway.PlaygroundClient
 import com.gggateway.gateway.RawTrafficStore
+import com.gggateway.gateway.RecoveryCacheStore
 import com.gggateway.gateway.RuntimeLogStore
 import com.gggateway.gateway.StreamPower
 import kotlinx.coroutines.CancellationException
@@ -97,6 +98,7 @@ class BridgeRuntime(val context: Context) {
     val logs = RuntimeLogStore(context.noBackupFilesDir.resolve("runtime-logs"), config, scope)
     val invocations = InvocationStore(context.noBackupFilesDir.resolve("invocations"), config)
     val captures = RawTrafficStore(context.noBackupFilesDir.resolve("captures"), config)
+    val recoveryCache = RecoveryCacheStore(context.noBackupFilesDir.resolve("recovery-cache.json"))
     val quotas = ModelQuotaStore(context.noBackupFilesDir.resolve("model-quotas.json"))
     val signers: AndroidSignerPool = AndroidSignerPool(
         context,
@@ -115,7 +117,7 @@ class BridgeRuntime(val context: Context) {
         onRegionPaused = { message -> signers.pauseForRegion(message) },
     )
     val gateway = LocalGateway(state, client, invocations, logs, captures, RequestPower(context),
-        elapsedTime = SystemClock::elapsedRealtime)
+        elapsedTime = SystemClock::elapsedRealtime, recoveryCache = recoveryCache)
     val tunnel = CloudflareTunnelClient(
         localPortProvider = { gateway.boundPort },
         apiKeyProvider = { state.snapshot.config.apiKey },
@@ -132,6 +134,7 @@ class BridgeRuntime(val context: Context) {
             signers.supportIssue()
         }
         captures.load()
+        recoveryCache.load()
         invocations.prune()
         runCatching { context.cacheDir.resolve("last_auth_failure_diag.json").delete() }
         if (!settingsUnreadable.value) cleanWebProfiles()

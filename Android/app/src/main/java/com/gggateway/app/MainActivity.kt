@@ -105,6 +105,7 @@ import com.gggateway.gateway.Account
 import com.gggateway.gateway.AccountTier
 import com.gggateway.gateway.Appearance
 import com.gggateway.gateway.GatewayPhase
+import com.gggateway.gateway.RecoveryCacheStatus
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -143,7 +144,11 @@ class MainActivity : ComponentActivity() {
 }
 
 internal enum class MainTab(val title: String, val icon: ImageVector) {
-    DASHBOARD("概览", Icons.Outlined.Home), ACCOUNTS("账号", Icons.Outlined.Person), RECORDS("记录", Icons.AutoMirrored.Outlined.List), SETTINGS("设置", Icons.Outlined.Settings)
+    DASHBOARD("概览", Icons.Outlined.Home),
+    ACCOUNTS("账号", Icons.Outlined.Person),
+    RECOVERY("取回", BridgeIcons.Inbox),
+    RECORDS("记录", Icons.AutoMirrored.Outlined.List),
+    SETTINGS("设置", Icons.Outlined.Settings),
 }
 
 internal fun Account.needsAttention(storageUnavailable: Boolean): Boolean =
@@ -162,6 +167,7 @@ internal sealed interface Page {
     data class Web(val accountId: String, val requestId: String = UUID.randomUUID().toString()) : Page { override val title = "账号网页" }
     data class Invocation(val id: String) : Page { override val title = "调用详情" }
     data class Capture(val id: String) : Page { override val title = "请求与响应" }
+    data class RecoveryDetail(val id: String) : Page { override val title = "缓存详情" }
     data object Key : Page { override val title = "编辑 API Key" }
     data object CloudflareTunnel : Page { override val title = "Cloudflare Tunnel" }
     data object SettingsAccess : Page { override val title = "服务与接入" }
@@ -329,6 +335,10 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
     val attention = remember(settings.accounts, unsupportedAccountIds) {
         settings.accounts.count { it.needsAttention(it.id in unsupportedAccountIds) }
     }
+    val recoveryEntries by runtime.recoveryCache.entries.collectAsStateWithLifecycle()
+    val continuingCount = remember(recoveryEntries) {
+        recoveryEntries.count { it.status == RecoveryCacheStatus.CONTINUING }
+    }
     val phase by runtime.gateway.phase.collectAsStateWithLifecycle()
     val transition by runtime.transitioning.collectAsStateWithLifecycle()
     val requested by runtime.serviceRequested.collectAsStateWithLifecycle()
@@ -450,6 +460,7 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                                 }
                                 null -> when (nav.tab) {
                                     MainTab.ACCOUNTS -> AccountToolbar(nav, settings.accounts.size)
+                                    MainTab.RECOVERY -> RecoveryToolbar(runtime)
                                     MainTab.RECORDS -> RecordsToolbar(runtime, nav)
                                     else -> Unit
                                 }
@@ -468,6 +479,12 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                                             Text(number(attention), Modifier.semantics { contentDescription = "$attention 个账号需要处理" })
                                         }
                                     }) { Icon(tab.icon, null) }
+                                } else if (tab == MainTab.RECOVERY && continuingCount > 0) {
+                                    BadgedBox(badge = {
+                                        androidx.compose.material3.Badge {
+                                            Text(number(continuingCount), Modifier.semantics { contentDescription = "$continuingCount 条后台续跑中" })
+                                        }
+                                    }) { Icon(tab.icon, null) }
                                 } else Icon(tab.icon, null)
                             }, label = { Text(tab.title) }) }
                     }
@@ -484,6 +501,7 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                         is Page.Web -> AccountWebScreen(runtime, nav, page)
                         is Page.Invocation -> InvocationScreen(runtime, nav, page.id)
                         is Page.Capture -> CaptureScreen(runtime, nav, page.id)
+                        is Page.RecoveryDetail -> RecoveryDetailScreen(runtime, nav, page.id)
                         Page.Key -> KeyEditor(nav, settings.config)
                         Page.CloudflareTunnel -> CloudflareTunnelEditor(runtime, nav, settings.config)
                         Page.SettingsAccess -> SettingsAccessScreen(runtime, nav, settings.config)
@@ -501,6 +519,7 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
                                 Dashboard(runtime, nav, phase, requested, transition, settings, unsupportedAccountIds, toggle)
                             }
                             MainTab.ACCOUNTS -> AccountsScreen(runtime, nav, phase, settings, unsupportedAccountIds, catalogAccounts)
+                            MainTab.RECOVERY -> RecoveryScreen(runtime, nav, settings.config)
                             MainTab.RECORDS -> tabState.SaveableStateProvider(MainTab.RECORDS.name) { RecordsScreen(runtime, nav) }
                             MainTab.SETTINGS -> SettingsScreen(runtime, nav, settings.config)
                         }

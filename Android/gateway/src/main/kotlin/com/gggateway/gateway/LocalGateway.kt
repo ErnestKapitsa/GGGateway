@@ -25,8 +25,11 @@ import io.ktor.utils.io.jvm.javaio.toOutputStream
 import io.ktor.utils.io.readAvailable
 import io.ktor.utils.io.writeStringUtf8
 import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.CoroutineExceptionHandler
+import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.DisposableHandle
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.NonCancellable
@@ -61,6 +64,7 @@ import java.net.InetAddress
 import java.net.NetworkInterface
 import java.net.URI
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 
 private const val REQUEST_BODY_LIMIT = 32 * 1024 * 1024
 private const val REQUEST_HEADER_LIMIT = 64 * 1024
@@ -80,12 +84,15 @@ class LocalGateway(
     private val elapsedTime: () -> Long = { System.nanoTime() / 1_000_000L },
     private val sseKeepaliveIntervalMs: Long = 25_000L,
     private val ssePreHeaderKeepaliveMs: Long = 100_000L,
+    val recoveryCache: RecoveryCacheStore? = null,
 ) {
     private val lifecycle = Mutex()
     private val listeners = mutableListOf<EmbeddedServer<GatewayCioEngine, CIOApplicationEngine.Configuration>>()
     private val status = MutableStateFlow(GatewayPhase.STOPPED)
     private val startedAt = MutableStateFlow<Long?>(null)
     private val requests = mutableSetOf<Job>()
+    private val backgroundScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val detachedJobs = mutableSetOf<Job>()
     val phase = status.asStateFlow()
     val runningSince = startedAt.asStateFlow()
     @Volatile private var generation = 0L
@@ -155,8 +162,10 @@ class LocalGateway(
         startedAt.value = null
         boundPort = null
         val pending = synchronized(requests) { requests.toList().also { requests.clear() } }
+        val detached = synchronized(detachedJobs) { detachedJobs.toList().also { detachedJobs.clear() } }
         withContext(cleanupDispatcher) {
             pending.forEach { it.cancel() }
+            detached.forEach { it.cancel() }
             try {
                 listeners.forEach { runCatching { it.stop(0, 1000) } }
                 listeners.clear()
@@ -312,6 +321,8 @@ class LocalGateway(
         }
         val requestJob = currentCoroutineContext().job
         var disconnect: DisposableHandle? = null
+        var detachedToBackground = false
+        val cache = recoveryCache?.takeIf { state.snapshot.config.keepOnDisconnect }
         try {
             try {
                 if (capturesOn) {
@@ -356,25 +367,48 @@ class LocalGateway(
                 }
                 armDisconnect()
                 currentCoroutineContext().ensureActive()
-                streamPower.acquire().use {
+                val power = streamPower.acquire()
+                var releasePowerHere = true
+                try {
                     if (delivery == Delivery.ONE) {
-                        upstream.generate(spec, wire, catalog, trace, capture) { conversion.accept(it) {} }
-                        ensureLive(id)
-                        val payload = conversion.clientResponse() ?: throw GatewayFailure(502, "上游响应为空。")
-                        if (capturesOn) clientResponse = capturedJson(payload)
-                        trace.returningBufferedResponse()
-                        disarmDisconnect()
-                        call.json(payload)
-                        trace.observeClientResponse(payload)
-                        ensureLive(id)
-                        conversion.commitSignatures()
+                        if (cache != null) {
+                            val detached = runUnaryWithRecovery(id, protocol, safeName, safePath, spec, wire, catalog, trace, capture, conversion, cache, power) { payload ->
+                                if (capturesOn) clientResponse = capturedJson(payload)
+                                trace.returningBufferedResponse()
+                                disarmDisconnect()
+                                call.json(payload)
+                                trace.observeClientResponse(payload)
+                            }
+                            if (detached) {
+                                detachedToBackground = true
+                                releasePowerHere = false
+                            }
+                        } else {
+                            upstream.generate(spec, wire, catalog, trace, capture) { conversion.accept(it) {} }
+                            ensureLive(id)
+                            val payload = conversion.clientResponse() ?: throw GatewayFailure(502, "上游响应为空。")
+                            if (capturesOn) clientResponse = capturedJson(payload)
+                            trace.returningBufferedResponse()
+                            disarmDisconnect()
+                            call.json(payload)
+                            trace.observeClientResponse(payload)
+                            ensureLive(id)
+                            conversion.commitSignatures()
+                        }
                     } else {
-                        val streaming = streamGeneration(call, id, protocol, delivery, spec, wire, catalog, trace, capture, conversion,
-                            armDisconnect = ::armDisconnect, disarmDisconnect = ::disarmDisconnect)
-                        code = streaming.first
-                        errorMessage = streaming.second
-                        end = if (code == 200) InvocationStatus.SUCCESS else InvocationStatus.ERROR
+                        val streaming = streamGeneration(call, id, protocol, delivery, safeName, safePath, spec, wire, catalog, trace, capture, conversion,
+                            cache = cache, power = power, armDisconnect = ::armDisconnect, disarmDisconnect = ::disarmDisconnect)
+                        if (streaming.detached) {
+                            detachedToBackground = true
+                            releasePowerHere = false
+                        } else {
+                            code = streaming.statusCode
+                            errorMessage = streaming.errorMessage
+                            end = if (code == 200) InvocationStatus.SUCCESS else InvocationStatus.ERROR
+                        }
                     }
+                } finally {
+                    if (releasePowerHere) power.close()
                 }
             } catch (error: Exception) {
                 if (error is CancellationException || error is ClientDisconnected) throw error
@@ -394,56 +428,218 @@ class LocalGateway(
                 }
             }
         } catch (cancelled: CancellationException) {
-            interrupted()
+            if (!detachedToBackground) interrupted()
             throw cancelled
         } catch (_: ClientDisconnected) {
-            interrupted()
+            if (!detachedToBackground) interrupted()
         } finally {
             disconnect?.dispose()
-            val captured = capture
-            withContext(NonCancellable) {
-                val captureId = if (captured != null) runCatching {
-                    val last = captured.lastRound
-                    val summary = CaptureSummary(id = trace.record.id, invocationId = trace.record.id, category = CaptureCategory.CHAT,
-                        method = "POST", clientPath = safePath, protocolKind = protocol.label, model = trace.record.model,
-                        accountLabel = trace.record.accountLabel, stream = trace.record.stream, httpStatus = code,
-                        durationMs = trace.durationMs, errorMessage = errorMessage?.let(DiagnosticRedaction::sanitize)?.takeUtf16Safe(2048))
-                    captures.saveStaged(CapturedTraffic(summary = summary, clientRequestHeaders = captured.headers,
-                        upstreamWireBody = last?.wireBody.orEmpty(), upstreamRawResponse = last?.rawResponse.orEmpty(),
-                        upstreamRounds = captured.allRounds, upstreamChunks = captured.upstreamChunks,
-                        upstreamMergedResponse = capturedJson(response?.mergedGemini()),
-                        clientRawResponse = clientResponse ?: captured.clientRaw.text(), clientChunks = captured.clientChunks,
-                        clientMergedResponse = clientResponse ?: capturedJson(response?.clientResponse())), captured.wireBodies)
-                }.onFailure { logs.log("Capture", "请求与响应数据保存失败（${it.javaClass.simpleName}）", LogLevel.WARN) }.getOrNull() else null
-                trace.finish(end, code, errorMessage, captureId, response?.groundingSources ?: 0)
-                if (end != InvocationStatus.SUCCESS) logs.log("Request", "[${trace.record.id.take(6)}] HTTP $code $errorMessage", LogLevel.WARN)
+            if (!detachedToBackground) {
+                withContext(NonCancellable) {
+                    finalizeInvocation(trace, capture, response, protocol, safePath, code, end, errorMessage, clientResponse)
+                }
             }
         }
     }
 
-    private suspend fun streamGeneration(
-        call: ApplicationCall, id: Long, protocol: ApiProtocol, delivery: Delivery, spec: ModelSpec, wire: JsonArray, catalog: Catalog,
-        trace: InvocationTrace, capture: RequestCapture?, conversion: ResponseConversion,
-        armDisconnect: () -> Unit, disarmDisconnect: () -> Unit,
-    ): Pair<Int, String?> {
-        var failure: GatewayFailure? = null
-        var terminalDelivered = false
-        try {
-            coroutineScope {
-                data class Message(val event: OutputEvent? = null, val failure: GatewayFailure? = null)
-                val messages = Channel<Message>(32)
-                val producer = launch {
-                    suspend fun emit(event: OutputEvent) { messages.send(Message(event = event)) }
-                    try {
-                        upstream.generate(spec, wire, catalog, trace, capture) { conversion.accept(it, ::emit) }
-                    } catch (error: CancellationException) {
-                        throw error
-                    } catch (error: Exception) {
-                        messages.send(Message(failure = error as? GatewayFailure ?: GatewayFailure(502, error.message ?: "Generation failed")))
-                    } finally {
-                        messages.close()
+    private fun finalizeInvocation(
+        trace: InvocationTrace,
+        captured: RequestCapture?,
+        response: ResponseConversion?,
+        protocol: ApiProtocol,
+        safePath: String,
+        code: Int,
+        end: InvocationStatus,
+        errorMessage: String?,
+        clientResponse: String?,
+    ) {
+        val captureId = if (captured != null) runCatching {
+            val last = captured.lastRound
+            val summary = CaptureSummary(id = trace.record.id, invocationId = trace.record.id, category = CaptureCategory.CHAT,
+                method = "POST", clientPath = safePath, protocolKind = protocol.label, model = trace.record.model,
+                accountLabel = trace.record.accountLabel, stream = trace.record.stream, httpStatus = code,
+                durationMs = trace.durationMs, errorMessage = errorMessage?.let(DiagnosticRedaction::sanitize)?.takeUtf16Safe(2048))
+            captures.saveStaged(CapturedTraffic(summary = summary, clientRequestHeaders = captured.headers,
+                upstreamWireBody = last?.wireBody.orEmpty(), upstreamRawResponse = last?.rawResponse.orEmpty(),
+                upstreamRounds = captured.allRounds, upstreamChunks = captured.upstreamChunks,
+                upstreamMergedResponse = capturedJson(response?.mergedGemini()),
+                clientRawResponse = clientResponse ?: captured.clientRaw.text(), clientChunks = captured.clientChunks,
+                clientMergedResponse = clientResponse ?: capturedJson(response?.clientResponse())), captured.wireBodies)
+        }.onFailure { logs.log("Capture", "请求与响应数据保存失败（${it.javaClass.simpleName}）", LogLevel.WARN) }.getOrNull() else null
+        trace.finish(end, code, errorMessage, captureId, response?.groundingSources ?: 0)
+        if (end != InvocationStatus.SUCCESS) logs.log("Request", "[${trace.record.id.take(6)}] HTTP $code $errorMessage", LogLevel.WARN)
+    }
+
+    private fun launchDetached(block: suspend CoroutineScope.() -> Unit): Job {
+        lateinit var job: Job
+        job = backgroundScope.launch {
+            try {
+                block()
+            } finally {
+                synchronized(detachedJobs) { detachedJobs.remove(job) }
+            }
+        }
+        synchronized(detachedJobs) {
+            if (!job.isCompleted) detachedJobs.add(job)
+        }
+        return job
+    }
+
+    private suspend fun runUnaryWithRecovery(
+        id: Long,
+        protocol: ApiProtocol,
+        safeName: String,
+        safePath: String,
+        spec: ModelSpec,
+        wire: JsonArray,
+        catalog: Catalog,
+        trace: InvocationTrace,
+        capture: RequestCapture?,
+        conversion: ResponseConversion,
+        cache: RecoveryCacheStore,
+        power: AutoCloseable,
+        deliver: suspend (JsonObject) -> Unit,
+    ): Boolean {
+        val entryId = trace.record.id
+        cache.start(entryId, safeName, trace.record.accountLabel)
+        val upstreamDone = CompletableDeferred<Result<Unit>>()
+        val detached = AtomicBoolean(false)
+        val producerFinished = AtomicBoolean(false)
+        val job = launchDetached {
+            var bgError: String? = null
+            var bgCode = 200
+            var bgEnd = InvocationStatus.SUCCESS
+            try {
+                upstream.generate(spec, wire, catalog, trace, capture) { chunk ->
+                    val (text, thought) = extractChunkTextAndThought(chunk)
+                    cache.append(entryId, text, thought)
+                    if (trace.record.accountLabel.isNotBlank()) cache.updateAccount(entryId, trace.record.accountLabel)
+                    conversion.accept(chunk) {}
+                }
+                if (detached.get()) conversion.commitSignatures()
+                upstreamDone.complete(Result.success(Unit))
+            } catch (cancelled: CancellationException) {
+                bgCode = 503
+                bgEnd = InvocationStatus.ERROR
+                bgError = "本地服务已停止。"
+                upstreamDone.complete(Result.failure(cancelled))
+                throw cancelled
+            } catch (error: Exception) {
+                val failure = error as? GatewayFailure ?: GatewayFailure(if (error is IllegalArgumentException) 400 else 502,
+                    error.message ?: "Generation failed")
+                bgCode = failure.status
+                bgEnd = InvocationStatus.ERROR
+                bgError = failure.message
+                upstreamDone.complete(Result.failure(error))
+            } finally {
+                withContext(NonCancellable) {
+                    cache.finish(entryId, bgError)
+                    producerFinished.set(true)
+                    if (detached.compareAndSet(true, false)) {
+                        finalizeInvocation(trace, capture, conversion, protocol, safePath, bgCode, bgEnd, bgError, null)
+                        power.close()
                     }
                 }
+            }
+        }
+        try {
+            upstreamDone.await().getOrThrow()
+            ensureLive(id)
+            val payload = conversion.clientResponse() ?: throw GatewayFailure(502, "上游响应为空。")
+            deliver(payload)
+            ensureLive(id)
+            conversion.commitSignatures()
+            return false
+        } catch (error: Exception) {
+            val isDisconnect = error is ClientDisconnected || (error is CancellationException && isLive(id))
+            if (isDisconnect && job.isActive && detached.compareAndSet(false, true)) {
+                if (producerFinished.get() && detached.compareAndSet(true, false)) {
+                    // Producer already exited finally before observing detached=true; let invoke() finalize normally.
+                    throw error
+                }
+                cache.markContinuing(entryId)
+                trace.event("客户端断开", "后台继续生成并写入取回缓存")
+                logs.log("Request", "[${entryId.take(6)}] 客户端已断开，后台继续生成并写入取回缓存")
+                return true
+            }
+            if (!isLive(id)) job.cancel()
+            throw error
+        }
+    }
+
+    private data class StreamOutcome(val statusCode: Int, val errorMessage: String?, val detached: Boolean = false)
+
+    private suspend fun streamGeneration(
+        call: ApplicationCall, id: Long, protocol: ApiProtocol, delivery: Delivery, safeName: String, safePath: String,
+        spec: ModelSpec, wire: JsonArray, catalog: Catalog,
+        trace: InvocationTrace, capture: RequestCapture?, conversion: ResponseConversion,
+        cache: RecoveryCacheStore?, power: AutoCloseable,
+        armDisconnect: () -> Unit, disarmDisconnect: () -> Unit,
+    ): StreamOutcome {
+        var failure: GatewayFailure? = null
+        var terminalDelivered = false
+        val entryId = trace.record.id
+        cache?.start(entryId, safeName, trace.record.accountLabel)
+        val clientGone = AtomicBoolean(false)
+        val detached = AtomicBoolean(false)
+        val producerFinished = AtomicBoolean(false)
+        var handedOff = false
+        data class Message(val event: OutputEvent? = null, val failure: GatewayFailure? = null)
+        val messages = Channel<Message>(32)
+        try {
+            coroutineScope {
+                suspend fun startProducer(inBackground: Boolean): Job {
+                    val block: suspend CoroutineScope.() -> Unit = {
+                        var bgError: String? = null
+                        var bgCode = 200
+                        var bgEnd = InvocationStatus.SUCCESS
+                        suspend fun offer(msg: Message) {
+                            if (clientGone.get()) return
+                            try {
+                                messages.send(msg)
+                            } catch (e: CancellationException) {
+                                if (!clientGone.get() || !isLive(id)) throw e
+                            } catch (_: Exception) {
+                                clientGone.set(true)
+                            }
+                        }
+                        suspend fun emit(event: OutputEvent) { offer(Message(event = event)) }
+                        try {
+                            upstream.generate(spec, wire, catalog, trace, capture) { chunk ->
+                                if (cache != null) {
+                                    val (text, thought) = extractChunkTextAndThought(chunk)
+                                    cache.append(entryId, text, thought)
+                                    if (trace.record.accountLabel.isNotBlank()) cache.updateAccount(entryId, trace.record.accountLabel)
+                                }
+                                conversion.accept(chunk, ::emit)
+                            }
+                            if (detached.get()) conversion.commitSignatures()
+                        } catch (error: CancellationException) {
+                            bgCode = 503
+                            bgEnd = InvocationStatus.ERROR
+                            bgError = "本地服务已停止。"
+                            throw error
+                        } catch (error: Exception) {
+                            val resolved = error as? GatewayFailure ?: GatewayFailure(502, error.message ?: "Generation failed")
+                            bgCode = resolved.status
+                            bgEnd = InvocationStatus.ERROR
+                            bgError = resolved.message
+                            offer(Message(failure = resolved))
+                        } finally {
+                            messages.close()
+                            withContext(NonCancellable) {
+                                cache?.finish(entryId, bgError)
+                                producerFinished.set(true)
+                                if (detached.compareAndSet(true, false)) {
+                                    finalizeInvocation(trace, capture, conversion, protocol, safePath, bgCode, bgEnd, bgError, null)
+                                    power.close()
+                                }
+                            }
+                        }
+                    }
+                    return if (inBackground) launchDetached(block) else launch(block = block)
+                }
+                val activeProducer = startProducer(inBackground = cache != null)
                 try {
                     val config = state.snapshot.config
                     val fromTunnel = isFromLocalTunnel(call)
@@ -568,20 +764,38 @@ class LocalGateway(
                         }
                     }
                 } finally {
-                    producer.cancel()
-                    messages.cancel()
-                    withContext(NonCancellable) { producer.cancelAndJoin() }
+                    val shouldDetach = cache != null && !terminalDelivered && failure == null && isLive(id) && activeProducer.isActive
+                    if (shouldDetach && detached.compareAndSet(false, true)) {
+                        clientGone.set(true)
+                        messages.cancel()
+                        if (producerFinished.get() && detached.compareAndSet(true, false)) {
+                            handedOff = false
+                        } else {
+                            handedOff = true
+                            cache.markContinuing(entryId)
+                            trace.event("客户端断开", "后台继续生成并写入取回缓存")
+                            logs.log("Request", "[${entryId.take(6)}] 客户端已断开，后台继续生成并写入取回缓存")
+                        }
+                    } else {
+                        clientGone.set(true)
+                        activeProducer.cancel()
+                        messages.cancel()
+                        withContext(NonCancellable) { activeProducer.cancelAndJoin() }
+                    }
                 }
             }
         } catch (error: ClientDisconnected) {
+            if (handedOff) return StreamOutcome(200, null, detached = true)
             if (!terminalDelivered || failure != null || !isLive(id)) throw error
         } catch (cancelled: CancellationException) {
+            if (handedOff) return StreamOutcome(200, null, detached = true)
             if (!terminalDelivered || failure != null || !isLive(id)) throw cancelled
         }
+        if (handedOff) return StreamOutcome(200, null, detached = true)
         if (!isLive(id)) throw CancellationException("本地服务已停止。")
         if (!terminalDelivered) currentCoroutineContext().ensureActive()
         if (failure == null) conversion.commitSignatures()
-        return (failure?.status ?: 200) to failure?.message
+        return StreamOutcome(failure?.status ?: 200, failure?.message, detached = false)
     }
 
     private fun isLive(id: Long): Boolean = id == generation && status.value != GatewayPhase.STOPPED
