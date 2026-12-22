@@ -442,7 +442,7 @@ class LocalGateway(
         }
     }
 
-    private fun finalizeInvocation(
+    private suspend fun finalizeInvocation(
         trace: InvocationTrace,
         captured: RequestCapture?,
         response: ResponseConversion?,
