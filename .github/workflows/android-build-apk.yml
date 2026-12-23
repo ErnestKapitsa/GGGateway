@@ -10,6 +10,7 @@ on:
       - "Android/**"
       - "shared/**"
       - ".github/workflows/android-build-apk.yml"
+      - ".github/debug.keystore"
 
 jobs:
   build-apk:
@@ -37,6 +38,11 @@ jobs:
           yes | "$SDKMANAGER" --licenses >/dev/null
           set -o pipefail
           "$SDKMANAGER" "platforms;android-36" "build-tools;35.0.0"
+
+      - name: Restore fixed debug keystore
+        run: |
+          mkdir -p "$HOME/.android"
+          cp ../.github/debug.keystore "$HOME/.android/debug.keystore"
 
       - name: Run gateway tests and build APK
         run: |

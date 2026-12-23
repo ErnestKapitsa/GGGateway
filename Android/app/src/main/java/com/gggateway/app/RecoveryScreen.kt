@@ -83,6 +83,7 @@ internal fun RecoveryToolbar(runtime: BridgeRuntime) {
 @Composable
 internal fun RecoveryScreen(runtime: BridgeRuntime, nav: BridgeNavigation, config: GatewayConfig) {
     val entries by runtime.recoveryCache.entries.collectAsStateWithLifecycle()
+    val pendingReplayId by runtime.recoveryCache.pendingReplayId.collectAsStateWithLifecycle()
     val context = LocalContext.current
     val toast = LocalToast.current
     val scope = rememberCoroutineScope()
@@ -165,8 +166,10 @@ internal fun RecoveryScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
             }
         } else {
             items(entries, key = { it.id }) { entry ->
+                val isArmed = pendingReplayId == entry.id
                 RecoveryEntryCard(
                     entry = entry,
+                    isArmedForReplay = isArmed,
                     onOpen = { nav.open(Page.RecoveryDetail(entry.id)) },
                     onCopyContent = {
                         if (entry.hasContent) {
@@ -175,6 +178,13 @@ internal fun RecoveryScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
                         } else {
                             toast("暂无可复制的正文")
                         }
+                    },
+                    onToggleReplay = {
+                        val armed = runtime.recoveryCache.togglePendingReplay(entry.id)
+                        toast(
+                            if (armed) "已设为下次 0 额度返回，回酒馆点发送/重新生成即可"
+                            else "已取消下次返回",
+                        )
                     },
                     onToggleLock = {
                         runtime.recoveryCache.toggleLock(entry.id)
@@ -189,8 +199,10 @@ internal fun RecoveryScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
 @Composable
 private fun RecoveryEntryCard(
     entry: RecoveryCacheEntry,
+    isArmedForReplay: Boolean,
     onOpen: () -> Unit,
     onCopyContent: () -> Unit,
+    onToggleReplay: () -> Unit,
     onToggleLock: () -> Unit,
 ) {
     val statusColor = recoveryStatusColor(entry)
@@ -232,6 +244,9 @@ private fun RecoveryEntryCard(
                         )
                     }
                     Badge(statusLabel, statusColor)
+                    if (isArmedForReplay) {
+                        Badge("待下次返回", MaterialTheme.colorScheme.tertiary)
+                    }
                     if (entry.locked) {
                         Badge("已锁定", MaterialTheme.colorScheme.primary)
                     }
@@ -291,6 +306,16 @@ private fun RecoveryEntryCard(
                             tint = if (entry.locked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
+                    OutlinedButton(
+                        onClick = onToggleReplay,
+                        enabled = !entry.status.isActive && (entry.hasContent || entry.hasReasoning),
+                        contentPadding = PaddingValues(horizontal = 10.dp, vertical = 4.dp),
+                    ) {
+                        Text(
+                            if (isArmedForReplay) "取消待发" else "下次返回",
+                            style = MaterialTheme.typography.labelMedium,
+                        )
+                    }
                     FilledTonalButton(
                         onClick = onCopyContent,
                         enabled = entry.hasContent,
@@ -309,7 +334,9 @@ private fun RecoveryEntryCard(
 @Composable
 internal fun RecoveryDetailScreen(runtime: BridgeRuntime, nav: BridgeNavigation, id: String) {
     val entries by runtime.recoveryCache.entries.collectAsStateWithLifecycle()
+    val pendingReplayId by runtime.recoveryCache.pendingReplayId.collectAsStateWithLifecycle()
     val entry = remember(entries, id) { entries.firstOrNull { it.id == id } }
+    val isArmedForReplay = pendingReplayId == id
     val context = LocalContext.current
     val toast = LocalToast.current
     var showReasoning by rememberSaveable(id) { mutableStateOf(false) }
@@ -344,6 +371,7 @@ internal fun RecoveryDetailScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
                     )
                 }
                 Badge(statusLabel, statusColor)
+                if (isArmedForReplay) Badge("待下次返回", MaterialTheme.colorScheme.tertiary)
                 if (entry.locked) Badge("已锁定", MaterialTheme.colorScheme.primary)
             }
             DetailValue("模型", entry.model.ifBlank { "未知模型" }, monospaced = true)
@@ -369,6 +397,18 @@ internal fun RecoveryDetailScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
                 Icon(BridgeIcons.Copy, contentDescription = null, modifier = Modifier.size(16.dp))
                 Spacer(Modifier.width(6.dp))
                 Text("复制正文")
+            }
+            OutlinedButton(
+                onClick = {
+                    val armed = runtime.recoveryCache.togglePendingReplay(entry.id)
+                    toast(
+                        if (armed) "已设为下次 0 额度返回，回酒馆点发送/重新生成即可"
+                        else "已取消下次返回",
+                    )
+                },
+                enabled = !entry.status.isActive && (entry.hasContent || entry.hasReasoning),
+            ) {
+                Text(if (isArmedForReplay) "取消待发" else "下次返回")
             }
             OutlinedButton(
                 onClick = {

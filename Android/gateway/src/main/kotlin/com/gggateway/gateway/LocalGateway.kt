@@ -339,6 +339,66 @@ class LocalGateway(
                 val safeName = diagnosticField(name, 256)
                 trace.update { it.copy(model = safeName, delivery = delivery.label) }
                 val spec = catalog.resolve(name) ?: throw GatewayFailure(404, "Unknown model: $safeName")
+                val replayEntry = recoveryCache?.takeUnless { isProbeLikeRequest(request) }?.consumePendingReplay()
+                if (replayEntry != null) {
+                    val replayConversion = ResponseConversion(
+                        protocol,
+                        spec,
+                        delivery != Delivery.ONE,
+                        includeUsage = false,
+                        includeGrounding = false,
+                        capture = capturesOn,
+                        signatures = signatures,
+                        unwrapReplyToolCalls = false,
+                    )
+                    response = replayConversion
+                    val replayParts = buildList {
+                        if (replayEntry.hasReasoning) {
+                            add(objectOf("text" to value(replayEntry.reasoning), "thought" to value(true)))
+                        }
+                        if (replayEntry.hasContent) {
+                            add(objectOf("text" to value(replayEntry.content)))
+                        }
+                    }
+                    val replayChunk = GenerationChunk(parts = replayParts, finish = "STOP")
+                    trace.event("取回回放", "0 额度返回已缓存正文（${replayEntry.contentLength} 字）")
+                    logs.log("Request", "[${trace.record.id.take(6)}] 0 额度回放取回缓存（正文 ${replayEntry.contentLength} 字）")
+                    if (delivery == Delivery.ONE) {
+                        replayConversion.accept(replayChunk) {}
+                        val payload = replayConversion.clientResponse() ?: throw GatewayFailure(502, "取回缓存为空。")
+                        if (capturesOn) clientResponse = capturedJson(payload)
+                        call.json(payload)
+                        trace.observeClientResponse(payload)
+                    } else {
+                        val events = mutableListOf<OutputEvent>()
+                        replayConversion.accept(replayChunk) { events.add(it) }
+                        replayConversion.finish { events.add(it) }
+                        val contentType = if (delivery == Delivery.SSE) ContentType.Text.EventStream else ContentType.Application.Json
+                        call.response.header("X-Accel-Buffering", "no")
+                        writingResponse {
+                            call.respondBytesWriter(contentType, HttpStatusCode.OK) {
+                                var any = false
+                                suspend fun framing(frame: String) {
+                                    writeFrame(frame)
+                                    capture?.clientRaw?.append(frame)
+                                }
+                                if (delivery == Delivery.JSON_ARRAY) framing("[")
+                                for (event in events) {
+                                    val json = event.body.toString()
+                                    val payload = if (delivery == Delivery.SSE) "data: $json\n\n"
+                                    else (if (any) "," else "") + json
+                                    writeFrame(payload)
+                                    trace.observeClientResponse(event.body)
+                                    any = true
+                                    capture?.clientChunk(payload, json)
+                                }
+                                if (delivery == Delivery.JSON_ARRAY) framing("]")
+                                else if (protocol == ApiProtocol.OPENAI) framing("data: [DONE]\n\n")
+                            }
+                        }
+                    }
+                    return
+                }
                 val body = RequestConversion.gemini(protocol, request, spec, signatures)
                 val search = body["tools"].items.any { it["googleSearch"].present != null }
                 val wire = WireEncoder.encode(body, spec.model.name)
@@ -1006,6 +1066,13 @@ class LocalGateway(
             }
         }
     }
+}
+
+private fun isProbeLikeRequest(request: JsonObject): Boolean {
+    val text = request["messages"].items.lastOrNull()?.get("content").text
+        ?: request["contents"].items.lastOrNull()?.get("parts")?.items?.lastOrNull()?.get("text").text
+        ?: return false
+    return "[[PG_CACHE_CTRL:" in text && ("probe=1" in text || "vprobe=1" in text)
 }
 
 private fun Throwable.isBindException(): Boolean = generateSequence(this) { it.cause }.take(8).any { it is BindException }

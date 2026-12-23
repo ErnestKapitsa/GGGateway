@@ -146,4 +146,27 @@ class RecoveryCacheTest {
         assertEquals("喵呼呼思考过程", resp["choices"][0]["message"]["reasoning_content"].text)
         assertEquals("stop", resp["choices"][0]["finish_reason"].text)
     }
+
+    @Test
+    fun armsAndConsumesPendingReplayOnce() {
+        val dir = Files.createTempDirectory("recovery-cache-replay").toFile()
+        try {
+            val store = RecoveryCacheStore(file = dir.resolve("recovery-cache.json"), publishIntervalMs = 0L)
+            store.start("r1", "pg-gemini-helium")
+            store.append("r1", "缓存正文", "缓存思考")
+            store.finish("r1")
+
+            assertTrue(store.togglePendingReplay("r1"))
+            assertEquals("r1", store.pendingReplayId.value)
+
+            val consumed = store.consumePendingReplay()
+            assertNotNull(consumed)
+            assertEquals("缓存正文", consumed.content)
+            assertEquals("缓存思考", consumed.reasoning)
+            assertEquals(null, store.pendingReplayId.value)
+            assertEquals(null, store.consumePendingReplay())
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
 }

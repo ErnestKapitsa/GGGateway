@@ -87,6 +87,8 @@ class RecoveryCacheStore(
     private val finished = mutableListOf<RecoveryCacheEntry>()
     private val updates = MutableStateFlow<List<RecoveryCacheEntry>>(emptyList())
     val entries = updates.asStateFlow()
+    private val pendingReplay = MutableStateFlow<String?>(null)
+    val pendingReplayId = pendingReplay.asStateFlow()
 
     fun load() {
         val loaded = runCatching {
@@ -230,6 +232,7 @@ class RecoveryCacheStore(
     fun delete(id: String) {
         lock.withLock {
             val removed = finished.removeAll { it.id == id }
+            if (pendingReplay.value == id) pendingReplay.value = null
             if (removed) {
                 publishLocked()
                 persistLocked()
@@ -240,6 +243,7 @@ class RecoveryCacheStore(
     fun clearUnlocked() {
         lock.withLock {
             val removed = finished.removeAll { !it.locked }
+            syncPendingReplayLocked()
             if (removed) {
                 publishLocked()
                 persistLocked()
@@ -251,14 +255,46 @@ class RecoveryCacheStore(
         lock.withLock {
             if (finished.isNotEmpty()) {
                 finished.clear()
+                syncPendingReplayLocked()
                 publishLocked()
                 persistLocked()
             }
         }
     }
 
+    private fun syncPendingReplayLocked() {
+        val armed = pendingReplay.value ?: return
+        val exists = active.containsKey(armed) || finished.any { it.id == armed }
+        if (!exists) pendingReplay.value = null
+    }
+
     fun get(id: String): RecoveryCacheEntry? = lock.withLock {
         active[id]?.entry ?: finished.firstOrNull { it.id == id }
+    }
+
+    fun togglePendingReplay(id: String): Boolean = lock.withLock {
+        if (pendingReplay.value == id) {
+            pendingReplay.value = null
+            return@withLock false
+        }
+        val entry = finished.firstOrNull { it.id == id } ?: active[id]?.entry ?: return@withLock false
+        if (!entry.hasContent && !entry.hasReasoning) return@withLock false
+        pendingReplay.value = id
+        true
+    }
+
+    fun clearPendingReplay(id: String? = null) = lock.withLock {
+        if (id == null || pendingReplay.value == id) {
+            pendingReplay.value = null
+        }
+    }
+
+    fun consumePendingReplay(): RecoveryCacheEntry? = lock.withLock {
+        val id = pendingReplay.value ?: return@withLock null
+        pendingReplay.value = null
+        val entry = finished.firstOrNull { it.id == id } ?: active[id]?.entry ?: return@withLock null
+        if (!entry.hasContent && !entry.hasReasoning) return@withLock null
+        entry
     }
 
     private fun trimFinishedLocked() {
@@ -271,6 +307,7 @@ class RecoveryCacheStore(
                 finished.removeAt(finished.lastIndex)
             }
         }
+        syncPendingReplayLocked()
     }
 
     private fun publishLocked() {
