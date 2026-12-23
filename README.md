@@ -15,7 +15,7 @@
 GG Gateway 将手机本机的 Google AI Studio 网页登录态转换为标准的 **OpenAI / Gemini** 接口，支持本机、同局域网以及通过内置 Cloudflare Tunnel 的公网 HTTPS 调用。
 
 ---
-
+[查看本分支更新说明](./fork_changelog.md)
 ## 下载与安装
 
 前往 [GitHub Releases](../../releases)，在对应平台版本的 **Assets** 中下载安装包：
