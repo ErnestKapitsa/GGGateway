@@ -353,7 +353,7 @@ class LocalGateway(
                     } }) }
                 trace.resolved(safeName, safeUpstreamModel, thinkingLevel ?: spec.thinking, thinkingDisabled)
                 val conversion = ResponseConversion(protocol, spec, delivery != Delivery.ONE, request["stream_options"]["include_usage"].boolean ?: true,
-                    search, capturesOn, signatures)
+                    search, capturesOn, signatures, state.snapshot.config.unwrapReplyToolCalls)
                 response = conversion
                 fun armDisconnect() {
                     disconnect?.dispose()

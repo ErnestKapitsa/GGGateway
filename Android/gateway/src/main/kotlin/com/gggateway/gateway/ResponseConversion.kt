@@ -105,6 +105,7 @@ internal class ResponseConversion(
     private val includeGrounding: Boolean,
     private val capture: Boolean,
     private val signatures: ThoughtSignatures,
+    private val unwrapReplyToolCalls: Boolean = false,
 ) {
     private val id = "chatcmpl-" + UUID.randomUUID().toString().replace("-", "").take(24)
     private val created = Instant.now().epochSecond
@@ -205,9 +206,23 @@ internal class ResponseConversion(
         return when (protocol) {
             ApiProtocol.GEMINI -> mergedGemini()
             else -> {
-                val content = parts.mapNotNull { if (it["thought"].boolean == true) null else visibleText(it) }.joinToString("")
-                val reasoning = parts.mapNotNull { if (it["thought"].boolean == true) it["text"].text else null }.joinToString("")
-                val tools = parts.filter { it["functionCall"] is JsonObject }.map { openAITool(it, null) }
+                val contentBuilder = StringBuilder()
+                val reasoningBuilder = StringBuilder()
+                val tools = mutableListOf<JsonObject>()
+                for (part in parts) {
+                    val unwrapped = unwrappedReplyTool(part)
+                    when {
+                        unwrapped != null -> {
+                            if (unwrapped.second.isNotEmpty()) reasoningBuilder.append(unwrapped.second)
+                            if (unwrapped.first.isNotEmpty()) contentBuilder.append(unwrapped.first)
+                        }
+                        part["thought"].boolean == true -> part["text"].text?.let(reasoningBuilder::append)
+                        part["functionCall"] is JsonObject -> tools.add(openAITool(part, null))
+                        else -> visibleText(part)?.let(contentBuilder::append)
+                    }
+                }
+                val content = contentBuilder.toString()
+                val reasoning = reasoningBuilder.toString()
                 val citations = if (includeGrounding) annotations(grounding.json(), parts) else emptyList()
                 val text = if (content.isBlank() && tools.isEmpty()) visibleFinishMessage.orEmpty() else content
                 val message = objectOf("role" to value("assistant"), "content" to value(text),
@@ -219,8 +234,12 @@ internal class ResponseConversion(
         }
     }
 
+    private fun unwrappedReplyTool(part: JsonObject): Pair<String, String>? =
+        if (unwrapReplyToolCalls && protocol == ApiProtocol.OPENAI) extractReplyToolCall(part) else null
+
     private fun preparePart(part: JsonObject): JsonObject {
         val call = part["functionCall"] as? JsonObject ?: return part
+        if (unwrappedReplyTool(part) != null) return part
         val previousId = call["id"].text?.takeIf(String::isNotBlank)
         val id = previousId ?: toolCallId()
         part["thoughtSignature"].text?.takeIf(String::isNotBlank)?.let { if (toolProofs.size < 256) toolProofs[id] = it }
@@ -258,6 +277,20 @@ internal class ResponseConversion(
     }
 
     private suspend fun openAIPart(part: JsonObject, emit: suspend (OutputEvent) -> Unit) {
+        val unwrapped = unwrappedReplyTool(part)
+        if (unwrapped != null) {
+            val (toolContent, toolThought) = unwrapped
+            if (toolThought.isNotEmpty()) {
+                startOpenAI(emit)
+                emit(OutputEvent(openAIChunk(objectOf("reasoning_content" to value(toolThought)))))
+            }
+            if (toolContent.isNotEmpty()) {
+                hasText = true
+                startOpenAI(emit)
+                emit(OutputEvent(openAIChunk(objectOf("content" to value(toolContent)))))
+            }
+            return
+        }
         val delta = when {
             part["functionCall"] is JsonObject -> objectOf("tool_calls" to wireList(openAITool(part, toolCount++)))
             part["thought"].boolean == true -> part["text"].text?.takeIf(String::isNotEmpty)?.let { objectOf("reasoning_content" to value(it)) }

@@ -1,5 +1,6 @@
 package com.gggateway.gateway
 
+import kotlinx.coroutines.runBlocking
 import java.nio.file.Files
 import kotlin.test.Test
 import kotlin.test.assertEquals
@@ -93,5 +94,56 @@ class RecoveryCacheTest {
         } finally {
             dir.deleteRecursively()
         }
+    }
+
+    @Test
+    fun extractsAndUnwrapsReplyToolCallContentAndThought() = runBlocking {
+        val part = objectOf(
+            "functionCall" to objectOf(
+                "name" to value("soliumbra_reply"),
+                "args" to objectOf(
+                    "game_content" to value("<game>第五十八章正文</game>"),
+                    "think_nya" to value("喵呼呼思考过程"),
+                ),
+            ),
+        )
+        val chunk = GenerationChunk(parts = listOf(part), finish = "STOP")
+        val (text, thought) = extractChunkTextAndThought(chunk)
+        assertEquals("<game>第五十八章正文</game>", text)
+        assertEquals("喵呼呼思考过程", thought)
+
+        val spec = ModelSpec("pg-gemini-helium", CatalogModel("gemini-helium"))
+        val streamConv = ResponseConversion(
+            ApiProtocol.OPENAI,
+            spec,
+            stream = true,
+            includeUsage = false,
+            includeGrounding = false,
+            capture = false,
+            signatures = ThoughtSignatures(),
+            unwrapReplyToolCalls = true,
+        )
+        val events = mutableListOf<OutputEvent>()
+        streamConv.accept(chunk) { events.add(it) }
+        streamConv.finish { events.add(it) }
+        assertTrue(events.any { it.body["choices"][0]["delta"]["reasoning_content"].text == "喵呼呼思考过程" })
+        assertTrue(events.any { it.body["choices"][0]["delta"]["content"].text == "<game>第五十八章正文</game>" })
+        assertEquals("stop", events.last().body["choices"][0]["finish_reason"].text)
+
+        val syncConv = ResponseConversion(
+            ApiProtocol.OPENAI,
+            spec,
+            stream = false,
+            includeUsage = false,
+            includeGrounding = false,
+            capture = false,
+            signatures = ThoughtSignatures(),
+            unwrapReplyToolCalls = true,
+        )
+        syncConv.accept(chunk) {}
+        val resp = assertNotNull(syncConv.clientResponse())
+        assertEquals("<game>第五十八章正文</game>", resp["choices"][0]["message"]["content"].text)
+        assertEquals("喵呼呼思考过程", resp["choices"][0]["message"]["reasoning_content"].text)
+        assertEquals("stop", resp["choices"][0]["finish_reason"].text)
     }
 }

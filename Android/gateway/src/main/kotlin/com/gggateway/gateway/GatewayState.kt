@@ -162,6 +162,7 @@ data class GatewayConfig(
     val retryCount: Int = 1,
     val retryIntervalMs: Int = 5_000,
     val keepOnDisconnect: Boolean = true,
+    val unwrapReplyToolCalls: Boolean = true,
     val activeWebViews: Int = 2,
     val signerMode: SignerMode = SignerMode.WAA_BRIDGE,
     val retainInvocations: Boolean = true,

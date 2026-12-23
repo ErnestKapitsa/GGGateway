@@ -6,6 +6,7 @@ import kotlinx.serialization.Serializable
 import kotlinx.serialization.decodeFromString
 import kotlinx.serialization.encodeToString
 import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonObject
 import java.io.File
 import java.util.concurrent.locks.ReentrantLock
 import kotlin.concurrent.withLock
@@ -292,6 +293,65 @@ class RecoveryCacheStore(
     }
 }
 
+private val REPLY_TOOL_CONTENT_KEYS = listOf(
+    "game_content",
+    "content",
+    "reply",
+    "response",
+    "story",
+    "narrative",
+    "text",
+    "message",
+    "body",
+    "output",
+)
+
+private val REPLY_TOOL_THOUGHT_KEYS = listOf(
+    "think_nya",
+    "reasoning_content",
+    "reasoning",
+    "thinking",
+    "thought",
+    "think",
+)
+
+internal fun extractReplyToolCall(part: JsonObject): Pair<String, String>? {
+    val call = part["functionCall"] as? JsonObject ?: return null
+    val args = call["args"] as? JsonObject ?: return null
+    val name = call["name"].text.orEmpty().lowercase()
+
+    val explicitGameContent = args["game_content"].text?.takeIf(String::isNotEmpty)
+    val contentEntry = if (explicitGameContent != null) {
+        "game_content" to explicitGameContent
+    } else {
+        REPLY_TOOL_CONTENT_KEYS.firstNotNullOfOrNull { key ->
+            args[key].text?.takeIf(String::isNotEmpty)?.let { key to it }
+        }
+    }
+    val thoughtEntry = REPLY_TOOL_THOUGHT_KEYS.firstNotNullOfOrNull { key ->
+        if (key == contentEntry?.first) null
+        else args[key].text?.takeIf(String::isNotEmpty)?.let { key to it }
+    } ?: args.entries.firstNotNullOfOrNull { (key, value) ->
+        val lower = key.lowercase()
+        if (key == contentEntry?.first) null
+        else if ("think" in lower || "thought" in lower || "reason" in lower) {
+            value.text?.takeIf(String::isNotEmpty)?.let { key to it }
+        } else null
+    }
+
+    val isReplyWrapper = explicitGameContent != null ||
+        name.contains("reply") ||
+        name.contains("respond") ||
+        name.contains("game_output") ||
+        name.contains("story_output")
+    if (!isReplyWrapper) return null
+
+    val content = contentEntry?.second.orEmpty()
+    val thought = thoughtEntry?.second.orEmpty()
+    if (content.isEmpty() && thought.isEmpty()) return null
+    return content to thought
+}
+
 internal fun extractChunkTextAndThought(chunk: GenerationChunk): Pair<String, String> {
     if (chunk.parts.isEmpty()) return "" to ""
     val content = StringBuilder()
@@ -302,8 +362,13 @@ internal fun extractChunkTextAndThought(chunk: GenerationChunk): Pair<String, St
         if (isThought) {
             if (!text.isNullOrEmpty()) thought.append(text)
         } else {
+            val toolReply = extractReplyToolCall(part)
             when {
                 !text.isNullOrEmpty() -> content.append(text)
+                toolReply != null -> {
+                    if (toolReply.first.isNotEmpty()) content.append(toolReply.first)
+                    if (toolReply.second.isNotEmpty()) thought.append(toolReply.second)
+                }
                 !part["executableCode"]["code"].text.isNullOrEmpty() -> {
                     content.append("\n```python\n").append(part["executableCode"]["code"].text).append("\n```\n")
                 }

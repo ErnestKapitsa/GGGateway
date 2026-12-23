@@ -123,6 +123,36 @@ internal fun RecoveryScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
                         },
                     )
                 }
+                HorizontalDivider()
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(
+                        modifier = Modifier.weight(1f).padding(end = 12.dp),
+                        verticalArrangement = Arrangement.spacedBy(2.dp),
+                    ) {
+                        Text(
+                            "工具正文直出",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                        Text(
+                            "自动解包 soliumbra_reply 等工具调用里的正文与思考，直接发给酒馆并写入取回。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
+                    Switch(
+                        checked = config.unwrapReplyToolCalls,
+                        onCheckedChange = { enabled ->
+                            scope.perform(runtime) {
+                                runtime.saveConfig { it.copy(unwrapReplyToolCalls = enabled) }
+                            }
+                        },
+                    )
+                }
             }
         }
 
