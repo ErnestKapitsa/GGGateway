@@ -53,4 +53,3 @@
 ## 使用与同步上游说明
 
 - **从仓库拉取 APK**：打开 GitHub 仓库的 **Actions → Android Build APK**，点进最新绿勾记录，在底部 **Artifacts** 下载 `GGGateway-Android-Recovery-APK` 解压安装即可。
-- **与旧版酒馆脚本兼容性**：使用本分支的原生取回功能时，建议关闭酒馆中旧的 `G点跳动` 脚本，避免前端重复拦截。
