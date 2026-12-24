@@ -159,12 +159,38 @@ class RecoveryCacheTest {
             assertTrue(store.togglePendingReplay("r1"))
             assertEquals("r1", store.pendingReplayId.value)
 
-            val consumed = store.consumePendingReplay()
+            val consumed = store.consumePendingReplay("pg-gemini-helium")
             assertNotNull(consumed)
             assertEquals("缓存正文", consumed.content)
             assertEquals("缓存思考", consumed.reasoning)
             assertEquals(null, store.pendingReplayId.value)
-            assertEquals(null, store.consumePendingReplay())
+            assertEquals(null, store.consumePendingReplay("pg-gemini-helium"))
+        } finally {
+            dir.deleteRecursively()
+        }
+    }
+
+    @Test
+    fun pendingReplayOnlyConsumesMatchingModel() {
+        val dir = Files.createTempDirectory("recovery-cache-replay-model").toFile()
+        try {
+            val store = RecoveryCacheStore(file = dir.resolve("recovery-cache.json"), publishIntervalMs = 0L)
+            store.start("r1", "pg-gemini-3-pro-preview")
+            store.append("r1", "主剧情正文", "主剧情思考")
+            store.finish("r1")
+
+            assertTrue(store.togglePendingReplay("r1"))
+            assertEquals("r1", store.pendingReplayId.value)
+
+            // Different model (e.g. summary plugin using flash) must not steal or clear the armed replay.
+            assertEquals(null, store.consumePendingReplay("pg-gemini-3-flash-preview"))
+            assertEquals("r1", store.pendingReplayId.value)
+
+            // Matching model consumes it once (case-insensitive).
+            val consumed = store.consumePendingReplay("PG-GEMINI-3-PRO-PREVIEW")
+            assertNotNull(consumed)
+            assertEquals("主剧情正文", consumed.content)
+            assertEquals(null, store.pendingReplayId.value)
         } finally {
             dir.deleteRecursively()
         }

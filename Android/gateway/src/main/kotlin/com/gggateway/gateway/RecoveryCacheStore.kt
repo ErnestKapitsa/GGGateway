@@ -289,11 +289,19 @@ class RecoveryCacheStore(
         }
     }
 
-    fun consumePendingReplay(): RecoveryCacheEntry? = lock.withLock {
+    fun consumePendingReplay(model: String? = null): RecoveryCacheEntry? = lock.withLock {
         val id = pendingReplay.value ?: return@withLock null
+        val entry = finished.firstOrNull { it.id == id } ?: active[id]?.entry
+        if (entry == null || (!entry.hasContent && !entry.hasReasoning)) {
+            pendingReplay.value = null
+            return@withLock null
+        }
+        val requestedModel = model?.trim()?.takeIf(String::isNotEmpty)
+        val entryModel = entry.model.trim()
+        if (requestedModel != null && entryModel.isNotEmpty() && !entryModel.equals(requestedModel, ignoreCase = true)) {
+            return@withLock null
+        }
         pendingReplay.value = null
-        val entry = finished.firstOrNull { it.id == id } ?: active[id]?.entry ?: return@withLock null
-        if (!entry.hasContent && !entry.hasReasoning) return@withLock null
         entry
     }
 

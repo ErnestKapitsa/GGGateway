@@ -339,7 +339,7 @@ class LocalGateway(
                 val safeName = diagnosticField(name, 256)
                 trace.update { it.copy(model = safeName, delivery = delivery.label) }
                 val spec = catalog.resolve(name) ?: throw GatewayFailure(404, "Unknown model: $safeName")
-                val replayEntry = recoveryCache?.takeUnless { isProbeLikeRequest(request) }?.consumePendingReplay()
+                val replayEntry = recoveryCache?.takeUnless { isProbeLikeRequest(request) }?.consumePendingReplay(safeName)
                 if (replayEntry != null) {
                     val replayConversion = ResponseConversion(
                         protocol,

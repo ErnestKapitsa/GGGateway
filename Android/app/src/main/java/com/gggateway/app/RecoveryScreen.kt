@@ -182,8 +182,10 @@ internal fun RecoveryScreen(runtime: BridgeRuntime, nav: BridgeNavigation, confi
                     onToggleReplay = {
                         val armed = runtime.recoveryCache.togglePendingReplay(entry.id)
                         toast(
-                            if (armed) "已设为下次 0 额度返回，回酒馆点发送/重新生成即可"
-                            else "已取消下次返回",
+                            if (armed) {
+                                val target = entry.model.takeIf(String::isNotBlank)?.let { "请求 $it 时" } ?: ""
+                                "已设为下次${target} 0 额度返回，回酒馆点发送/重新生成即可"
+                            } else "已取消下次返回",
                         )
                     },
                     onToggleLock = {
@@ -402,8 +404,10 @@ internal fun RecoveryDetailScreen(runtime: BridgeRuntime, nav: BridgeNavigation,
                 onClick = {
                     val armed = runtime.recoveryCache.togglePendingReplay(entry.id)
                     toast(
-                        if (armed) "已设为下次 0 额度返回，回酒馆点发送/重新生成即可"
-                        else "已取消下次返回",
+                        if (armed) {
+                            val target = entry.model.takeIf(String::isNotBlank)?.let { "请求 $it 时" } ?: ""
+                            "已设为下次${target} 0 额度返回，回酒馆点发送/重新生成即可"
+                        } else "已取消下次返回",
                     )
                 },
                 enabled = !entry.status.isActive && (entry.hasContent || entry.hasReasoning),
