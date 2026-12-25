@@ -39,15 +39,16 @@ jobs:
           set -o pipefail
           "$SDKMANAGER" "platforms;android-36" "build-tools;35.0.0"
 
-      - name: Restore fixed debug keystore
-        run: |
-          mkdir -p "$HOME/.android"
-          cp ../.github/debug.keystore "$HOME/.android/debug.keystore"
-
       - name: Run gateway tests and build APK
+        env:
+          ANDROID_DEV_KEYSTORE_PATH: ${{ github.workspace }}/.github/debug.keystore
+          ANDROID_DEV_KEYSTORE_PASSWORD: android
+          ANDROID_DEV_KEY_ALIAS: androiddebugkey
+          ANDROID_DEV_KEY_PASSWORD: android
         run: |
           set -euo pipefail
           ./gradlew --no-daemon :gateway:test :app:assembleDebug
+          "$ANDROID_HOME/build-tools/35.0.0/apksigner" verify --print-certs app/build/outputs/apk/debug/app-debug.apk
 
       - name: Upload APK artifact
         uses: actions/upload-artifact@v4
