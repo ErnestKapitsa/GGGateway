@@ -331,13 +331,14 @@ class RecoveryCacheStore(
         var changed = false
         val cfg = config?.invoke()
         val cap = (cfg?.recoveryMaxSlots ?: maxSlots).coerceIn(1, 200)
-        val limitBytes = (cfg?.recoveryLimitMB ?: DEFAULT_LIMIT_MB).coerceIn(1, 1024) * 1024L * 1024L
-        val retentionHours = (cfg?.recoveryRetentionHours ?: DEFAULT_RETENTION_HOURS).coerceIn(1, 24 * 365)
-        val cutoffMs = clockMs() - retentionHours * 3_600_000L
 
-        // 1. Evict expired unlocked entries first.
-        if (finished.removeAll { !it.locked && it.updatedAt < cutoffMs }) {
-            changed = true
+        // 1. Evict expired unlocked entries when dynamic retention config is provided.
+        if (cfg != null) {
+            val retentionHours = cfg.recoveryRetentionHours.coerceIn(1, 24 * 365)
+            val cutoffMs = clockMs() - retentionHours * 3_600_000L
+            if (finished.removeAll { !it.locked && it.updatedAt < cutoffMs }) {
+                changed = true
+            }
         }
 
         // 2. Enforce max slot count (prefer evicting oldest unlocked entries).
@@ -351,12 +352,15 @@ class RecoveryCacheStore(
             changed = true
         }
 
-        // 3. Enforce total byte capacity (keep at least 1 entry if a single entry exceeds limit).
-        var totalBytes = finished.sumOf(::estimateEntryBytes)
-        while (finished.size > 1 && totalBytes > limitBytes) {
-            val evictIndex = finished.indexOfLast { !it.locked }.takeIf { it >= 0 } ?: finished.lastIndex
-            totalBytes -= estimateEntryBytes(finished.removeAt(evictIndex))
-            changed = true
+        // 3. Enforce total byte capacity when dynamic retention config is provided.
+        if (cfg != null) {
+            val limitBytes = cfg.recoveryLimitMB.coerceIn(1, 1024) * 1024L * 1024L
+            var totalBytes = finished.sumOf(::estimateEntryBytes)
+            while (finished.size > 1 && totalBytes > limitBytes) {
+                val evictIndex = finished.indexOfLast { !it.locked }.takeIf { it >= 0 } ?: finished.lastIndex
+                totalBytes -= estimateEntryBytes(finished.removeAt(evictIndex))
+                changed = true
+            }
         }
 
         syncPendingReplayLocked()
