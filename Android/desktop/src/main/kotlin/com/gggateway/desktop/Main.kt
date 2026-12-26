@@ -1,7 +1,10 @@
 package com.gggateway.desktop
 
+import com.gggateway.gateway.CloudflareTunnelClient
+import com.gggateway.gateway.GatewayPhase
 import com.gggateway.gateway.GatewayState
 import com.gggateway.gateway.InvocationStore
+import com.gggateway.gateway.LocalApiKey
 import com.gggateway.gateway.LocalGateway
 import com.gggateway.gateway.LogLevel
 import com.gggateway.gateway.PlaygroundClient
@@ -12,6 +15,9 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.combine
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -32,7 +38,7 @@ fun main(args: Array<String>) = runBlocking {
     val logs = RuntimeLogStore(dataDir.resolve("runtime-logs"), configProvider, scope)
     val invocations = InvocationStore(dataDir.resolve("invocations"), configProvider)
     val captures = RawTrafficStore(dataDir.resolve("captures"), configProvider)
-    val recoveryCache = RecoveryCacheStore(dataDir.resolve("recovery-cache.json"))
+    val recoveryCache = RecoveryCacheStore(dataDir.resolve("recovery-cache.json"), config = configProvider)
     captures.load()
     recoveryCache.load()
 
@@ -51,14 +57,51 @@ fun main(args: Array<String>) = runBlocking {
         captures = captures,
         recoveryCache = recoveryCache,
     )
+    val tunnel = CloudflareTunnelClient(
+        localPortProvider = { gateway.boundPort },
+        apiKeyProvider = { state.snapshot.config.apiKey },
+        tunnelOriginToken = gateway.tunnelOriginToken,
+        logs = logs,
+        clientArch = desktopClientArch(),
+    )
     val console = WebConsoleServer(
         uiPort = parsed.uiPort,
         state = state,
         gateway = gateway,
         signer = signer,
         recoveryCache = recoveryCache,
+        captures = captures,
+        tunnel = tunnel,
         logs = logs,
     )
+
+    // Keep Cloudflare Tunnel lifecycle synchronized with gateway phase and settings.
+    val tunnelSyncJob = scope.launch(Dispatchers.IO) {
+        combine(
+            gateway.phase,
+            state.state.map { settings ->
+                val cfg = settings.config
+                val validKey = LocalApiKey.valid(LocalApiKey.normalize(cfg.apiKey))
+                Triple(
+                    cfg.cloudflareTunnelEnabled && validKey,
+                    cfg.cloudflareTunnelToken.trim(),
+                    cfg.cloudflareTunnelConnections.coerceIn(
+                        CloudflareTunnelClient.MIN_CONNECTIONS,
+                        CloudflareTunnelClient.MAX_CONNECTIONS,
+                    ),
+                )
+            },
+        ) { phase, (enabled, token, connections) ->
+            if (phase == GatewayPhase.RUNNING && enabled && token.isNotBlank()) token to connections else null
+        }.distinctUntilChanged().collect { active ->
+            if (active != null) {
+                runCatching { tunnel.start(active.first, active.second) }
+                    .onFailure { error -> logs.log("Tunnel", "启动 Cloudflare 隧道失败：${error.message}", LogLevel.WARN) }
+            } else {
+                runCatching { tunnel.stop() }
+            }
+        }
+    }
 
     gateway.start()
     console.start()
@@ -90,12 +133,30 @@ fun main(args: Array<String>) = runBlocking {
     val latch = CountDownLatch(1)
     Runtime.getRuntime().addShutdownHook(Thread {
         keepAliveJob.cancel()
+        tunnelSyncJob.cancel()
+        runCatching { runBlocking { tunnel.stop() } }
         runCatching { runBlocking { gateway.stop() } }
         runCatching { console.close() }
         runCatching { signer.close() }
         latch.countDown()
     })
     latch.await()
+}
+
+private fun desktopClientArch(): String {
+    val os = System.getProperty("os.name").orEmpty().lowercase()
+    val arch = System.getProperty("os.arch").orEmpty().lowercase()
+    val osTag = when {
+        "win" in os -> "windows"
+        "mac" in os || "darwin" in os -> "darwin"
+        else -> "linux"
+    }
+    val archTag = when {
+        "aarch64" in arch || "arm64" in arch -> "arm64"
+        "64" in arch -> "amd64"
+        else -> "386"
+    }
+    return "${osTag}_${archTag}"
 }
 
 private data class CliOptions(

@@ -55,9 +55,12 @@ class RecoveryCacheStore(
     private val maxCharsPerEntry: Int = DEFAULT_MAX_CHARS,
     private val clockMs: () -> Long = System::currentTimeMillis,
     private val publishIntervalMs: Long = 350L,
+    private val config: (() -> GatewayConfig)? = null,
 ) {
     companion object {
         const val DEFAULT_MAX_SLOTS = 10
+        const val DEFAULT_LIMIT_MB = 50
+        const val DEFAULT_RETENTION_HOURS = 168
         const val DEFAULT_MAX_CHARS = 2 * 1024 * 1024
         private val codec = Json {
             ignoreUnknownKeys = true
@@ -305,8 +308,39 @@ class RecoveryCacheStore(
         entry
     }
 
-    private fun trimFinishedLocked() {
-        val cap = maxSlots.coerceAtLeast(1)
+    fun prune(): Boolean = lock.withLock {
+        val changed = trimFinishedLocked()
+        if (changed) {
+            publishLocked()
+            persistLocked()
+        }
+        changed
+    }
+
+    fun storageBytes(): Long = lock.withLock {
+        if (file.isFile) file.length() else finished.sumOf(::estimateEntryBytes)
+    }
+
+    private fun estimateEntryBytes(entry: RecoveryCacheEntry): Long =
+        entry.content.toByteArray(Charsets.UTF_8).size.toLong() +
+            entry.reasoning.toByteArray(Charsets.UTF_8).size.toLong() +
+            entry.errorMessage.orEmpty().toByteArray(Charsets.UTF_8).size.toLong() +
+            256L
+
+    private fun trimFinishedLocked(): Boolean {
+        var changed = false
+        val cfg = config?.invoke()
+        val cap = (cfg?.recoveryMaxSlots ?: maxSlots).coerceIn(1, 200)
+        val limitBytes = (cfg?.recoveryLimitMB ?: DEFAULT_LIMIT_MB).coerceIn(1, 1024) * 1024L * 1024L
+        val retentionHours = (cfg?.recoveryRetentionHours ?: DEFAULT_RETENTION_HOURS).coerceIn(1, 24 * 365)
+        val cutoffMs = clockMs() - retentionHours * 3_600_000L
+
+        // 1. Evict expired unlocked entries first.
+        if (finished.removeAll { !it.locked && it.updatedAt < cutoffMs }) {
+            changed = true
+        }
+
+        // 2. Enforce max slot count (prefer evicting oldest unlocked entries).
         while (finished.size > cap) {
             val evictIndex = finished.indexOfLast { !it.locked }
             if (evictIndex >= 0) {
@@ -314,8 +348,19 @@ class RecoveryCacheStore(
             } else {
                 finished.removeAt(finished.lastIndex)
             }
+            changed = true
         }
+
+        // 3. Enforce total byte capacity (keep at least 1 entry if a single entry exceeds limit).
+        var totalBytes = finished.sumOf(::estimateEntryBytes)
+        while (finished.size > 1 && totalBytes > limitBytes) {
+            val evictIndex = finished.indexOfLast { !it.locked }.takeIf { it >= 0 } ?: finished.lastIndex
+            totalBytes -= estimateEntryBytes(finished.removeAt(evictIndex))
+            changed = true
+        }
+
         syncPendingReplayLocked()
+        return changed
     }
 
     private fun publishLocked() {
