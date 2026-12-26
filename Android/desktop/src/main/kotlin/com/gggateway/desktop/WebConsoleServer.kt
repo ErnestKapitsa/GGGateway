@@ -12,6 +12,7 @@ import com.gggateway.gateway.RuntimeLogStore
 import io.ktor.http.ContentType
 import io.ktor.http.HttpMethod
 import io.ktor.http.HttpStatusCode
+import io.ktor.http.withCharset
 import io.ktor.server.application.ApplicationCall
 import io.ktor.server.application.ApplicationCallPipeline
 import io.ktor.server.application.call
@@ -176,7 +177,7 @@ class WebConsoleServer(
                     val items = logs.latest.value.takeLast(150).reversed().map { entry ->
                         objectOf(
                             "id" to value(entry.id),
-                            "time" to value(entry.time),
+                            "time" to value(entry.timestamp),
                             "level" to value(entry.level.name),
                             "category" to value(entry.category),
                             "message" to value(entry.message),
