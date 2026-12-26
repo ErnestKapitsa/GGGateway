@@ -15,4 +15,4 @@ dependencyResolutionManagement {
 }
 
 rootProject.name = "GGGateway-Android"
-include(":app", ":gateway")
+include(":app", ":gateway", ":desktop")

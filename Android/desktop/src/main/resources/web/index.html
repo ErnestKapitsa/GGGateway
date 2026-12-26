@@ -1,0 +1,505 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>GGGateway PC 网页控制台</title>
+  <style>
+    :root {
+      --bg: #0f1117;
+      --panel: #171a23;
+      --panel-2: #1f2430;
+      --border: #2a3040;
+      --text: #e6e9f2;
+      --muted: #98a2b3;
+      --accent: #6c8cff;
+      --accent-soft: rgba(108, 140, 255, 0.16);
+      --green: #2dd4bf;
+      --amber: #fbbf24;
+      --red: #f87171;
+      --radius: 12px;
+    }
+    * { box-sizing: border-box; }
+    body {
+      margin: 0;
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Microsoft YaHei", sans-serif;
+      background: var(--bg);
+      color: var(--text);
+      line-height: 1.5;
+    }
+    header {
+      position: sticky;
+      top: 0;
+      z-index: 20;
+      background: rgba(15, 17, 23, 0.88);
+      backdrop-filter: blur(10px);
+      border-bottom: 1px solid var(--border);
+      padding: 12px 20px;
+      display: flex;
+      align-items: center;
+      justify-content: space-between;
+      gap: 12px;
+      flex-wrap: wrap;
+    }
+    .brand { display: flex; align-items: center; gap: 10px; font-weight: 700; font-size: 16px; }
+    .dot { width: 10px; height: 10px; border-radius: 50%; background: var(--red); display: inline-block; }
+    .dot.running { background: var(--green); box-shadow: 0 0 8px var(--green); }
+    nav { display: flex; gap: 6px; flex-wrap: wrap; }
+    nav button {
+      background: transparent;
+      color: var(--muted);
+      border: 1px solid transparent;
+      padding: 7px 14px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 14px;
+      font-weight: 500;
+    }
+    nav button.active { background: var(--accent-soft); color: var(--accent); border-color: rgba(108, 140, 255, 0.35); }
+    main { max-width: 1040px; margin: 20px auto; padding: 0 16px 60px; }
+    .tab { display: none; }
+    .tab.active { display: block; }
+    .card {
+      background: var(--panel);
+      border: 1px solid var(--border);
+      border-radius: var(--radius);
+      padding: 16px 18px;
+      margin-bottom: 14px;
+    }
+    .card h2, .card h3 { margin: 0 0 12px; font-size: 15px; }
+    .row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; }
+    .grid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 12px; }
+    .kv { background: var(--panel-2); border: 1px solid var(--border); border-radius: 10px; padding: 12px; }
+    .kv .k { font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+    .kv .v { font-size: 14px; font-family: ui-monospace, Consolas, monospace; word-break: break-all; }
+    .btn {
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      padding: 7px 12px;
+      border-radius: 8px;
+      cursor: pointer;
+      font-size: 13px;
+    }
+    .btn:hover { border-color: var(--accent); }
+    .btn.primary { background: var(--accent); border-color: var(--accent); color: #fff; font-weight: 600; }
+    .btn.warn { background: rgba(251, 191, 36, 0.16); border-color: rgba(251, 191, 36, 0.5); color: var(--amber); }
+    .btn.danger { background: rgba(248, 113, 113, 0.14); border-color: rgba(248, 113, 113, 0.45); color: var(--red); }
+    .btn.sm { padding: 4px 9px; font-size: 12px; }
+    .badge {
+      display: inline-block;
+      padding: 2px 8px;
+      border-radius: 999px;
+      font-size: 12px;
+      background: var(--panel-2);
+      color: var(--muted);
+      border: 1px solid var(--border);
+    }
+    .badge.ok { color: var(--green); border-color: rgba(45, 212, 191, 0.4); }
+    .badge.warn { color: var(--amber); border-color: rgba(251, 191, 36, 0.45); }
+    .badge.err { color: var(--red); border-color: rgba(248, 113, 113, 0.45); }
+    input[type="text"], input[type="number"], textarea {
+      width: 100%;
+      background: var(--panel-2);
+      color: var(--text);
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 8px 10px;
+      font-size: 13px;
+      font-family: inherit;
+    }
+    textarea { min-height: 88px; font-family: ui-monospace, Consolas, monospace; }
+    label.switch { display: flex; align-items: center; gap: 8px; cursor: pointer; font-size: 14px; }
+    pre.content-box {
+      background: #0b0d12;
+      border: 1px solid var(--border);
+      border-radius: 8px;
+      padding: 10px 12px;
+      white-space: pre-wrap;
+      word-break: break-word;
+      max-height: 260px;
+      overflow-y: auto;
+      font-size: 13px;
+      margin: 8px 0 0;
+    }
+    .log-line { font-family: ui-monospace, Consolas, monospace; font-size: 12px; padding: 5px 0; border-bottom: 1px solid rgba(255,255,255,0.05); }
+    .toast {
+      position: fixed;
+      right: 20px;
+      bottom: 20px;
+      background: #232938;
+      border: 1px solid var(--accent);
+      color: var(--text);
+      padding: 10px 16px;
+      border-radius: 10px;
+      font-size: 13px;
+      display: none;
+      z-index: 100;
+      box-shadow: 0 8px 24px rgba(0,0,0,0.45);
+    }
+    .muted { color: var(--muted); font-size: 13px; }
+    .spacer { height: 10px; }
+  </style>
+</head>
+<body>
+  <header>
+    <div class="brand">
+      <span id="statusDot" class="dot"></span>
+      <span>GGGateway PC 网页版</span>
+      <span id="phaseBadge" class="badge">加载中</span>
+    </div>
+    <nav>
+      <button class="active" data-tab="overview">概览</button>
+      <button data-tab="accounts">账号</button>
+      <button data-tab="recovery">取回</button>
+      <button data-tab="settings">设置</button>
+      <button data-tab="logs">日志</button>
+    </nav>
+  </header>
+
+  <main>
+    <section id="tab-overview" class="tab active">
+      <div class="card">
+        <div class="row">
+          <h2>网关运行状态</h2>
+          <div style="display:flex;gap:8px;">
+            <button class="btn primary" onclick="apiPost('/api/gateway/start').then(refreshAll)">启动网关</button>
+            <button class="btn danger" onclick="apiPost('/api/gateway/stop').then(refreshAll)">停止网关</button>
+          </div>
+        </div>
+        <div class="grid" style="margin-top:12px;">
+          <div class="kv">
+            <div class="k">OpenAI Base URL（填进酒馆）</div>
+            <div class="v" id="openaiUrl">-</div>
+            <div class="spacer"></div>
+            <button class="btn sm" onclick="copyById('openaiUrl')">复制地址</button>
+          </div>
+          <div class="kv">
+            <div class="k">API Key</div>
+            <div class="v" id="apiKeyVal">-</div>
+            <div class="spacer"></div>
+            <button class="btn sm" onclick="copyById('apiKeyVal')">复制 Key</button>
+            <button class="btn sm" onclick="apiPost('/api/settings/reset-key').then(refreshAll)">重置</button>
+          </div>
+          <div class="kv">
+            <div class="k">账号可用数</div>
+            <div class="v" id="accountSummary">-</div>
+          </div>
+          <div class="kv">
+            <div class="k">本机 Chrome 签名内核</div>
+            <div class="v" id="chromeSummary">-</div>
+          </div>
+        </div>
+      </div>
+      <div class="card">
+        <h3>快速上手</h3>
+        <div class="muted">
+          1. 切到「账号」页，新增账号后点击「打开 Chrome 登录」完成 Google AI Studio 登录，再点「提取登录凭证」（也可直接粘贴 Cookie 导入）。<br>
+          2. 在 SillyTavern 中将反代地址填为上面的 <b>OpenAI Base URL</b>，密钥填上面的 <b>API Key</b>。<br>
+          3. 本程序每 20 分钟自动刷新登录态保活；酒馆断线时后台自动续跑，可在「取回」页复制或按模型 0 额度「下次返回」。
+        </div>
+      </div>
+    </section>
+
+    <section id="tab-accounts" class="tab">
+      <div class="card">
+        <div class="row">
+          <h2>账号管理</h2>
+          <div style="display:flex;gap:8px;align-items:center;">
+            <input id="newAccountLabel" type="text" placeholder="账号备注（可选）" style="width:180px;">
+            <button class="btn primary" onclick="addAccount()">新增账号</button>
+          </div>
+        </div>
+      </div>
+      <div id="accountsList"></div>
+    </section>
+
+    <section id="tab-recovery" class="tab">
+      <div class="card">
+        <div class="row">
+          <div>
+            <h2 style="margin-bottom:4px;">取回缓存（最近 10 条）</h2>
+            <div class="muted">「下次返回」已按模型名隔离，主剧情与柏宝书等副 API 互不抢占。</div>
+          </div>
+          <div style="display:flex;gap:8px;">
+            <button class="btn" onclick="loadRecovery()">刷新</button>
+            <button class="btn danger" onclick="apiPost('/api/recovery/clear-unlocked').then(loadRecovery)">清空未锁定</button>
+          </div>
+        </div>
+      </div>
+      <div id="recoveryList"></div>
+    </section>
+
+    <section id="tab-settings" class="tab">
+      <div class="card">
+        <h2>网关设置</h2>
+        <div class="grid">
+          <div>
+            <div class="muted" style="margin-bottom:4px;">API 监听端口</div>
+            <input id="cfgPort" type="number" min="1025" max="65535">
+          </div>
+          <div>
+            <div class="muted" style="margin-bottom:4px;">API Key</div>
+            <input id="cfgApiKey" type="text">
+          </div>
+        </div>
+        <div class="spacer"></div>
+        <label class="switch"><input id="cfgLan" type="checkbox"> 允许局域网设备访问（0.0.0.0）</label>
+        <div class="spacer"></div>
+        <label class="switch"><input id="cfgKeep" type="checkbox"> 断线续跑取回（客户端断开后后台继续收完并缓存）</label>
+        <div class="spacer"></div>
+        <label class="switch"><input id="cfgUnwrap" type="checkbox"> 回复型工具调用正文直出（解包 *_reply 到 content / reasoning_content）</label>
+        <div class="spacer"></div>
+        <button class="btn primary" onclick="saveSettings()">保存设置</button>
+      </div>
+    </section>
+
+    <section id="tab-logs" class="tab">
+      <div class="card">
+        <div class="row">
+          <h2>实时运行日志</h2>
+          <button class="btn sm" onclick="loadLogs()">刷新日志</button>
+        </div>
+        <div id="logsList" style="margin-top:10px;"></div>
+      </div>
+    </section>
+  </main>
+
+  <div id="toast" class="toast"></div>
+
+  <script>
+    let currentTab = 'overview';
+    document.querySelectorAll('nav button').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('nav button').forEach(b => b.classList.remove('active'));
+        document.querySelectorAll('.tab').forEach(t => t.classList.remove('active'));
+        btn.classList.add('active');
+        currentTab = btn.dataset.tab;
+        document.getElementById('tab-' + currentTab).classList.add('active');
+        refreshTab(currentTab);
+      });
+    });
+
+    function showToast(msg) {
+      const el = document.getElementById('toast');
+      el.textContent = msg;
+      el.style.display = 'block';
+      clearTimeout(window.__toastTimer);
+      window.__toastTimer = setTimeout(() => el.style.display = 'none', 2800);
+    }
+
+    async function apiGet(url) {
+      const r = await fetch(url);
+      const data = await r.json();
+      if (!r.ok) throw new Error(data.error || ('HTTP ' + r.status));
+      return data;
+    }
+
+    async function apiPost(url, body = {}) {
+      const r = await fetch(url, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const data = await r.json();
+      if (!r.ok) {
+        showToast('失败：' + (data.error || r.status));
+        throw new Error(data.error || ('HTTP ' + r.status));
+      }
+      return data;
+    }
+
+    async function apiDelete(url) {
+      const r = await fetch(url, { method: 'DELETE' });
+      const data = await r.json();
+      if (!r.ok) {
+        showToast('失败：' + (data.error || r.status));
+        throw new Error(data.error || ('HTTP ' + r.status));
+      }
+      return data;
+    }
+
+    function copyText(text, label) {
+      navigator.clipboard.writeText(text).then(() => showToast('已复制' + (label || ''))).catch(() => showToast('复制失败'));
+    }
+
+    function copyById(id) {
+      copyText(document.getElementById(id).textContent || '', '');
+    }
+
+    function esc(s) {
+      return String(s || '').replace(/[&<>"']/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#39;' }[c]));
+    }
+
+    async function loadStatus() {
+      const s = await apiGet('/api/status');
+      const running = s.phase === 'RUNNING';
+      document.getElementById('statusDot').className = 'dot' + (running ? ' running' : '');
+      document.getElementById('phaseBadge').textContent = running ? '运行中' : s.phase;
+      document.getElementById('phaseBadge').className = 'badge ' + (running ? 'ok' : 'err');
+      document.getElementById('openaiUrl').textContent = s.openaiBaseUrl;
+      document.getElementById('apiKeyVal').textContent = s.apiKey || '(未设置)';
+      document.getElementById('accountSummary').textContent = s.availableAccountCount + ' / ' + s.accountCount + ' 可用';
+      document.getElementById('chromeSummary').textContent = s.chromeDetected ? ('已就绪：' + s.chromePath) : '未检测到 Chrome/Edge';
+      if (currentTab !== 'settings') {
+        document.getElementById('cfgPort').value = s.port;
+        document.getElementById('cfgApiKey').value = s.apiKey || '';
+        document.getElementById('cfgLan').checked = !!s.allowLan;
+        document.getElementById('cfgKeep').checked = !!s.keepOnDisconnect;
+        document.getElementById('cfgUnwrap').checked = !!s.unwrapReplyToolCalls;
+      }
+    }
+
+    async function addAccount() {
+      const input = document.getElementById('newAccountLabel');
+      await apiPost('/api/accounts', { label: input.value });
+      input.value = '';
+      showToast('已新增账号');
+      await loadAccounts();
+    }
+
+    async function loadAccounts() {
+      const data = await apiGet('/api/accounts');
+      const box = document.getElementById('accountsList');
+      if (!data.accounts.length) {
+        box.innerHTML = '<div class="card muted">还没有账号，点击右上角「新增账号」开始吧。</div>';
+        return;
+      }
+      box.innerHTML = data.accounts.map(a => `
+        <div class="card">
+          <div class="row">
+            <div>
+              <b>${esc(a.label)}</b>
+              <span class="badge ${a.available ? 'ok' : 'warn'}">${a.signedIn ? (a.available ? '可用' : '需检查') : '未登录'}</span>
+              <span class="badge">${esc(a.tier)}</span>
+              ${a.email ? `<span class="muted" style="margin-left:6px;">${esc(a.email)}</span>` : ''}
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              ${a.chromeLoginActive
+                ? `<button class="btn primary sm" onclick="finishChromeLogin('${a.id}')">提取 Chrome 登录凭证</button>`
+                : `<button class="btn primary sm" onclick="startChromeLogin('${a.id}')">打开 Chrome 登录</button>`}
+              <button class="btn sm" onclick="toggleCookieBox('${a.id}')">粘贴 Cookie</button>
+              <button class="btn sm" onclick="apiPost('/api/accounts/${a.id}/refresh').then(() => { showToast('已刷新等级'); loadAccounts(); })">刷新等级</button>
+              <button class="btn sm" onclick="apiPost('/api/accounts/${a.id}/toggle').then(loadAccounts)">${a.enabled ? '停用' : '启用'}</button>
+              <button class="btn danger sm" onclick="apiDelete('/api/accounts/${a.id}').then(loadAccounts)">删除</button>
+            </div>
+          </div>
+          <div class="muted" style="margin-top:8px;">
+            Cookie 数：${a.cookieCount} · 成功 ${a.successes} / 失败 ${a.failures}
+            ${a.loginRequired ? ' · <span style="color:var(--red);">登录已失效，请重新登录</span>' : ''}
+            ${a.verification ? (' · <span style="color:var(--amber);">' + esc(a.verification) + '</span>') : ''}
+          </div>
+          <div id="cookie-box-${a.id}" style="display:none;margin-top:10px;">
+            <textarea id="cookie-input-${a.id}" placeholder="粘贴 Cookie 头字符串、EditThisCookie JSON 或 Netscape 格式"></textarea>
+            <div class="spacer"></div>
+            <button class="btn primary sm" onclick="importCookies('${a.id}')">保存 Cookie</button>
+          </div>
+        </div>
+      `).join('');
+    }
+
+    function toggleCookieBox(id) {
+      const el = document.getElementById('cookie-box-' + id);
+      el.style.display = el.style.display === 'none' ? 'block' : 'none';
+    }
+
+    async function startChromeLogin(id) {
+      await apiPost('/api/accounts/' + id + '/chrome-login/start');
+      showToast('已打开 Chrome，请在窗口中完成 AI Studio 登录后回来点「提取 Chrome 登录凭证」');
+      await loadAccounts();
+    }
+
+    async function finishChromeLogin(id) {
+      await apiPost('/api/accounts/' + id + '/chrome-login/finish');
+      showToast('登录凭证提取成功！');
+      await loadAccounts();
+      await loadStatus();
+    }
+
+    async function importCookies(id) {
+      const raw = document.getElementById('cookie-input-' + id).value;
+      await apiPost('/api/accounts/' + id + '/import-cookies', { cookies: raw });
+      showToast('Cookie 导入成功！');
+      await loadAccounts();
+      await loadStatus();
+    }
+
+    async function loadRecovery() {
+      const data = await apiGet('/api/recovery');
+      const box = document.getElementById('recoveryList');
+      if (!data.entries.length) {
+        box.innerHTML = '<div class="card muted">暂无取回缓存，发起对话后会自动保留最近 10 条。</div>';
+        return;
+      }
+      box.innerHTML = data.entries.map(e => `
+        <div class="card">
+          <div class="row">
+            <div>
+              <b>${esc(e.model)}</b>
+              <span class="badge ${e.status === 'COMPLETED' ? 'ok' : (e.status === 'PARTIAL' ? 'warn' : '')}">${esc(e.statusLabel)}</span>
+              ${e.armed ? '<span class="badge warn">待下次返回（仅匹配此模型）</span>' : ''}
+              ${e.locked ? '<span class="badge">已锁定</span>' : ''}
+              <span class="muted" style="margin-left:6px;">正文 ${e.contentLength} 字 · 思考 ${e.reasoningLength} 字</span>
+            </div>
+            <div style="display:flex;gap:6px;flex-wrap:wrap;">
+              <button class="btn sm" onclick='copyText(${JSON.stringify(e.content)}, "正文")'>复制正文</button>
+              <button class="btn ${e.armed ? 'warn' : 'primary'} sm" onclick="toggleReplay('${e.id}', '${esc(e.model)}')">${e.armed ? '取消待发' : '下次返回'}</button>
+              <button class="btn sm" onclick="apiPost('/api/recovery/${e.id}/lock').then(loadRecovery)">${e.locked ? '解锁' : '锁定'}</button>
+              <button class="btn danger sm" onclick="apiDelete('/api/recovery/${e.id}').then(loadRecovery)">删除</button>
+            </div>
+          </div>
+          ${e.errorMessage ? `<div class="muted" style="color:var(--amber);margin-top:6px;">${esc(e.errorMessage)}</div>` : ''}
+          ${e.content ? `<pre class="content-box">${esc(e.content)}</pre>` : ''}
+        </div>
+      `).join('');
+    }
+
+    async function toggleReplay(id, model) {
+      const res = await apiPost('/api/recovery/' + id + '/replay');
+      showToast(res.armed ? ('已设为下次请求 ' + model + ' 时 0 额度返回') : '已取消下次返回');
+      await loadRecovery();
+    }
+
+    async function saveSettings() {
+      await apiPost('/api/settings', {
+        port: parseInt(document.getElementById('cfgPort').value, 10),
+        apiKey: document.getElementById('cfgApiKey').value,
+        allowLan: document.getElementById('cfgLan').checked,
+        keepOnDisconnect: document.getElementById('cfgKeep').checked,
+        unwrapReplyToolCalls: document.getElementById('cfgUnwrap').checked,
+      });
+      showToast('设置已保存');
+      await loadStatus();
+    }
+
+    async function loadLogs() {
+      const data = await apiGet('/api/logs');
+      const box = document.getElementById('logsList');
+      box.innerHTML = data.logs.map(l => {
+        const cls = l.level === 'ERROR' ? 'err' : (l.level === 'WARN' ? 'warn' : '');
+        return `<div class="log-line"><span class="muted">${esc(l.time.slice(11, 19))}</span> <span class="badge ${cls}">${esc(l.category)}</span> ${esc(l.message)}</div>`;
+      }).join('') || '<div class="muted">暂无日志</div>';
+    }
+
+    async function refreshTab(tab) {
+      try {
+        await loadStatus();
+        if (tab === 'accounts') await loadAccounts();
+        if (tab === 'recovery') await loadRecovery();
+        if (tab === 'logs') await loadLogs();
+      } catch (_) {}
+    }
+
+    async function refreshAll() {
+      await refreshTab(currentTab);
+    }
+
+    refreshAll();
+    setInterval(() => {
+      if (currentTab === 'overview' || currentTab === 'recovery' || currentTab === 'logs') {
+        refreshTab(currentTab);
+      }
+    }, 3000);
+  </script>
+</body>
+</html>

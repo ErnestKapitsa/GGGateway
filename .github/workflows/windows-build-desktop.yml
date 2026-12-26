@@ -1,0 +1,69 @@
+name: Windows Build PC Web Edition
+run-name: "[Windows PC Web] ${{ github.ref_name }}"
+
+on:
+  workflow_dispatch:
+  push:
+    branches:
+      - main
+    paths:
+      - "Android/gateway/**"
+      - "Android/desktop/**"
+      - "Android/settings.gradle.kts"
+      - ".github/workflows/windows-build-desktop.yml"
+
+jobs:
+  build-windows-pc:
+    name: Build Windows Portable PC Web Edition
+    runs-on: windows-latest
+    defaults:
+      run:
+        shell: pwsh
+        working-directory: Android
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+
+      - name: Set up JDK 17
+        uses: actions/setup-java@v5
+        with:
+          distribution: temurin
+          java-version: "17"
+          cache: gradle
+          cache-dependency-path: "Android/**/*gradle*"
+
+      - name: Run gateway and desktop tests and installDist
+        run: |
+          .\gradlew.bat --no-daemon :gateway:test :desktop:test :desktop:installDist
+
+      - name: Assemble self-contained Windows portable bundle
+        run: |
+          $stage = Join-Path $PWD "desktop\build\portable"
+          if (Test-Path $stage) { Remove-Item -Recurse -Force $stage }
+          New-Item -ItemType Directory -Force -Path $stage | Out-Null
+
+          Copy-Item -Recurse -Force "desktop\build\install\gggateway-pc\*" $stage
+
+          & "$env:JAVA_HOME\bin\jlink.exe" `
+            --add-modules java.base,java.logging,java.net.http,java.naming,java.management,java.sql,jdk.crypto.ec,jdk.unsupported `
+            --strip-debug --no-man-pages --no-header-files --compress=2 `
+            --output (Join-Path $stage "runtime")
+
+          $launcher = @'
+          @echo off
+          setlocal
+          cd /d "%~dp0"
+          set "JAVA_HOME=%~dp0runtime"
+          set "PATH=%JAVA_HOME%\bin;%PATH%"
+          echo Starting GGGateway PC Web Edition...
+          call "%~dp0bin\gggateway-pc.bat" %*
+          pause
+          '@
+          Set-Content -Path (Join-Path $stage "启动GGGateway.bat") -Value $launcher -Encoding UTF8
+
+      - name: Upload Windows PC Web artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: GGGateway-PC-Web-Windows
+          path: Android/desktop/build/portable
+          retention-days: 30
