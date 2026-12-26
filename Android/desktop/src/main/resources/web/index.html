@@ -190,6 +190,7 @@
             <div class="v" id="chromeSummary">-</div>
           </div>
         </div>
+        <div id="lanShareBox" style="display:none;margin-top:12px;"></div>
       </div>
       <div class="card">
         <h3>快速上手</h3>
@@ -244,7 +245,7 @@
           </div>
         </div>
         <div class="spacer"></div>
-        <label class="switch"><input id="cfgLan" type="checkbox"> 允许局域网设备访问（0.0.0.0）</label>
+        <label class="switch"><input id="cfgLan" type="checkbox"> 允许局域网设备访问（API 与网页控制台均监听 0.0.0.0）</label>
         <div class="spacer"></div>
         <label class="switch"><input id="cfgKeep" type="checkbox"> 断线续跑取回（客户端断开后后台继续收完并缓存）</label>
         <div class="spacer"></div>
@@ -341,6 +342,17 @@
       document.getElementById('apiKeyVal').textContent = s.apiKey || '(未设置)';
       document.getElementById('accountSummary').textContent = s.availableAccountCount + ' / ' + s.accountCount + ' 可用';
       document.getElementById('chromeSummary').textContent = s.chromeDetected ? ('已就绪：' + s.chromePath) : '未检测到 Chrome/Edge';
+      const lanBox = document.getElementById('lanShareBox');
+      if (s.allowLan && s.lanIps && s.lanIps.length) {
+        lanBox.style.display = 'block';
+        lanBox.innerHTML = '<div class="kv"><div class="k">局域网 / 热点共享地址（同热点设备无需开 VPN，直接填下面地址）</div>' + s.lanIps.map(ip => {
+          const apiUrl = 'http://' + ip + ':' + s.port + '/v1';
+          const uiUrl = 'http://' + ip + ':' + s.uiPort;
+          return `<div class="row" style="margin-top:8px;"><div class="v">酒馆 API：${esc(apiUrl)}<br>手机控制台：${esc(uiUrl)}</div><div style="display:flex;gap:6px;"><button class="btn sm" onclick="copyText('${esc(apiUrl)}','局域网 API')">复制 API</button><button class="btn sm" onclick="copyText('${esc(uiUrl)}','手机控制台地址')">复制控制台</button></div></div>`;
+        }).join('') + '</div>';
+      } else {
+        lanBox.style.display = 'none';
+      }
       if (currentTab !== 'settings') {
         document.getElementById('cfgPort').value = s.port;
         document.getElementById('cfgApiKey').value = s.apiKey || '';

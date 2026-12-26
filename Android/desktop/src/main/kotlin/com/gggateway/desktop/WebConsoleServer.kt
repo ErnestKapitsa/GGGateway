@@ -26,9 +26,16 @@ import io.ktor.server.request.httpMethod
 import io.ktor.server.request.path
 import io.ktor.server.request.receiveText
 import io.ktor.server.response.respondText
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.launch
 import kotlinx.serialization.json.JsonArray
 import kotlinx.serialization.json.JsonObject
 import java.io.Closeable
+import java.net.Inet4Address
+import java.net.NetworkInterface
 
 class WebConsoleServer(
     private val uiPort: Int,
@@ -38,13 +45,16 @@ class WebConsoleServer(
     private val recoveryCache: RecoveryCacheStore,
     private val logs: RuntimeLogStore,
 ) : Closeable {
+    private val lifecycleScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
     private var server: EmbeddedServer<CIOApplicationEngine, CIOApplicationEngine.Configuration>? = null
     private val indexHtml: String by lazy {
         javaClass.getResourceAsStream("/web/index.html")?.bufferedReader(Charsets.UTF_8)?.use { it.readText() }
             ?: "<h1>GGGateway PC Web Console</h1><p>index.html resource missing</p>"
     }
 
+    @Synchronized
     fun start() {
+        val bindHost = if (state.snapshot.config.allowLan) "0.0.0.0" else "127.0.0.1"
         val cfg = serverConfig {
             module {
                 intercept(ApplicationCallPipeline.Call) {
@@ -55,10 +65,17 @@ class WebConsoleServer(
         }
         server = embeddedServer(CIO, cfg) {
             connector {
-                host = "127.0.0.1"
+                host = bindHost
                 port = uiPort
             }
         }.start(wait = false)
+        logs.log("WebUI", "网页控制台已监听 http://$bindHost:$uiPort")
+    }
+
+    @Synchronized
+    fun restart() {
+        close()
+        start()
     }
 
     private suspend fun handle(call: ApplicationCall) {
@@ -163,11 +180,19 @@ class WebConsoleServer(
                         cur.copy(config = next)
                     }
                     val nextCfg = state.snapshot.config
-                    if (gateway.phase.value == GatewayPhase.RUNNING && (nextCfg.port != prevPort || nextCfg.allowLan != prevLan)) {
+                    val lanChanged = nextCfg.allowLan != prevLan
+                    if (gateway.phase.value == GatewayPhase.RUNNING && (nextCfg.port != prevPort || lanChanged)) {
                         gateway.stop()
                         gateway.start()
                     }
                     respondJson(call, buildStatusJson())
+                    if (lanChanged) {
+                        lifecycleScope.launch {
+                            delay(250)
+                            runCatching { restart() }
+                                .onFailure { err -> logs.log("WebUI", "重启控制台监听失败：${err.message}", LogLevel.WARN) }
+                        }
+                    }
                 }
                 method == HttpMethod.Post && path == "/api/settings/reset-key" -> {
                     state.update { cur -> cur.copy(config = cur.config.copy(apiKey = LocalApiKey.generate()).normalized()) }
@@ -203,11 +228,13 @@ class WebConsoleServer(
         val cfg = state.snapshot.config
         val port = gateway.boundPort ?: cfg.port
         val chrome = ChromeLocator.findExecutable()?.absolutePath.orEmpty()
+        val lanIps = detectLanIps()
         return objectOf(
             "phase" to value(gateway.phase.value.name),
             "port" to value(port),
             "uiPort" to value(uiPort),
             "allowLan" to value(cfg.allowLan),
+            "lanIps" to JsonArray(lanIps.mapNotNull(::value)),
             "apiKey" to value(cfg.apiKey),
             "openaiBaseUrl" to value("http://127.0.0.1:$port/v1"),
             "geminiBaseUrl" to value("http://127.0.0.1:$port"),
@@ -220,6 +247,16 @@ class WebConsoleServer(
             "regionPause" to value(state.snapshot.regionPause),
         )
     }
+
+    private fun detectLanIps(): List<String> = runCatching {
+        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            .filter { it.isUp && !it.isLoopback && !it.isVirtual }
+            .flatMap { it.inetAddresses.toList() }
+            .filterIsInstance<Inet4Address>()
+            .filter { !it.isLoopbackAddress && it.isSiteLocalAddress }
+            .map { it.hostAddress }
+            .distinct()
+    }.getOrDefault(emptyList())
 
     private fun buildAccountsArray(): JsonArray = JsonArray(
         state.snapshot.accounts.map { acc ->
