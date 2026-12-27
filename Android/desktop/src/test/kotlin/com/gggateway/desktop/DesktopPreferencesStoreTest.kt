@@ -131,4 +131,25 @@ class DesktopPreferencesStoreTest {
             dir.deleteRecursively()
         }
     }
+
+    @Test
+    fun classifiesAnonymousPreflightResponsesSafely() {
+        assertTrue(DesktopChromeSigner.classifyPreflightResponse(200, "https://aistudio.google.com/", "<html>ok</html>").ok)
+        assertTrue(DesktopChromeSigner.classifyPreflightResponse(302, "https://accounts.google.com/ServiceLogin", "").ok)
+
+        val sorry = DesktopChromeSigner.classifyPreflightResponse(200, "https://www.google.com/sorry/index", "")
+        assertTrue(!sorry.ok)
+
+        val captcha = DesktopChromeSigner.classifyPreflightResponse(200, "https://aistudio.google.com/", "Our systems have detected unusual traffic")
+        assertTrue(!captcha.ok)
+
+        val region = DesktopChromeSigner.classifyPreflightResponse(200, "https://aistudio.google.com/available-regions", "")
+        assertTrue(!region.ok)
+
+        val forbidden = DesktopChromeSigner.classifyPreflightResponse(403, "https://aistudio.google.com/", "")
+        assertTrue(!forbidden.ok)
+
+        val serverErr = DesktopChromeSigner.classifyPreflightResponse(503, "https://aistudio.google.com/", "")
+        assertTrue(!serverErr.ok)
+    }
 }

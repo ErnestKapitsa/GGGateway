@@ -36,6 +36,7 @@
 
 ### 4. Windows PC 网页版（`Android/desktop`）
 - **独立桌面运行与 Chrome CDP 签名**：复用共享 `:gateway` 核心，通过本机 Chrome CDP 完成账号登录、Cookie 导入与 20 分钟定时保活；提供内置网页控制台（默认 `127.0.0.1:18081`），开启允许局域网访问后同步监听 `0.0.0.0`。
+- **低风险按需静默续期**：平时仅走轻量 HTTP 保活，不主动拉起浏览器；仅在明确遇到短效 Cookie 过期（`AuthRequired / NotSignedIn`，且非二次验证/地区封锁）时，先对 `aistudio.google.com` 做匿名无 Cookie 前置连通性探测（拦截断网、`/sorry/` 人机验证、地区受限），通过后才按 **单账号 15 分钟冷却 + 全局串行锁** 启动 `--headless=new` 原 Profile 刷新并校验核心鉴权 Cookie 后回写，失败即熔断并确保进程退出不锁目录。
 - **启停状态清晰化与地址栏重构**：顶部与概览页拆分明确的「启动网关 / 停止网关」按钮与状态徽章；地址栏按 **本机回环 / 局域网 / 移动热点 / 公网隧道** 独立分组展示并支持一键复制，自动过滤 VMware、Hyper-V、WSL、Docker、Tailscale、Clash/mihomo/sing-box TUN 等虚拟网卡，同时保留 Windows 移动热点地址。
 - **「请求与响应」抓包与导出**：支持网页端直接开关抓包与配置保留时长/容量上限，提供分类与关键词搜索、多轮上游请求切换查看，以及整条 JSON / 客户端请求 / 上游原始请求与响应 / 合并响应分项导出下载。
 - **Cloudflare Tunnel（CF 隧道）**：复刻安卓端内置纯 JVM 隧道能力，支持粘贴原始 Token 或整段 `cloudflared service install ...` 命令、自动补齐 API Key、配置连接数与保活选项、手动重连，并在概览页直接展示公网 HTTPS 接入地址。

@@ -22,11 +22,15 @@ import com.gggateway.gateway.WaaInterpreterCache
 import com.gggateway.gateway.WaaNetworkClient
 import com.gggateway.gateway.WaaProtocol
 import com.gggateway.gateway.WaaShellBridge
+import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
+import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
+import okhttp3.Request
 import java.io.Closeable
 import java.io.File
+import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.TimeUnit
 
@@ -54,14 +58,45 @@ class DesktopChromeSigner(
         var shell: HeadlessWaaShell? = null,
     )
 
+    internal data class PreflightResult(val ok: Boolean, val reason: String = "")
+
+    companion object {
+        private const val AUTO_RENEW_COOLDOWN_MS = 15 * 60_000L
+        private val AUTH_COOKIE_NAMES = setOf("SAPISID", "__Secure-1PAPISID", "__Secure-3PAPISID")
+
+        internal fun classifyPreflightResponse(code: Int, finalUrl: String, bodySnippet: String): PreflightResult {
+            val lowerUrl = finalUrl.lowercase(Locale.ROOT)
+            val lowerBody = bodySnippet.lowercase(Locale.ROOT)
+            if ("/sorry/" in lowerUrl || "unusual traffic" in lowerBody || "g-recaptcha" in lowerBody) {
+                return PreflightResult(false, "当前出口 IP 触发 Google 人机验证，已跳过自动续期")
+            }
+            if ("unsupported" in lowerUrl || "available-regions" in lowerUrl || code == 403 || code == 451) {
+                return PreflightResult(false, "当前出口 IP 地区受限（HTTP $code），已跳过自动续期")
+            }
+            if (code in 200..399) {
+                return PreflightResult(true)
+            }
+            return PreflightResult(false, "前置网络探测返回异常状态（HTTP $code），已跳过自动续期")
+        }
+    }
+
     private val cdpHttp = OkHttpClient.Builder()
         .connectTimeout(10, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
+        .build()
+    private val preflightHttp = OkHttpClient.Builder()
+        .connectTimeout(8, TimeUnit.SECONDS)
+        .readTimeout(8, TimeUnit.SECONDS)
+        .callTimeout(10, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
         .build()
     private val waaClient = WaaNetworkClient()
     private val waaCache = WaaInterpreterCache(dataDir.resolve("waa-cache"))
     private val accounts = ConcurrentHashMap<String, AccountWaaState>()
     private val activeLogins = ConcurrentHashMap<String, InteractiveChromeLogin>()
+    private val autoRenewGlobalMutex = Mutex()
+    private val lastAutoRenewAt = ConcurrentHashMap<String, Long>()
 
     private fun accountState(id: String): AccountWaaState = accounts.computeIfAbsent(id) { AccountWaaState() }
 
@@ -113,7 +148,7 @@ class DesktopChromeSigner(
                 snapshotWaaLocked(current, shell, digest, promptSample)
             }
 
-            val session = buildSessionMaterial(current.id, meta, shell.userAgent)
+            val session = buildSessionMaterial(current.id, st.meta ?: meta, shell.userAgent)
             SignedRequest(proof = proof, session = session)
         }
     }
@@ -195,7 +230,18 @@ class DesktopChromeSigner(
                 st.mutex.withLock {
                     val ua = st.shell?.userAgent ?: desktopFallbackUa()
                     val bridge = cookieBridgeFor(account.id)
-                    val pageMeta = waaClient.fetchPageMetadata(account.authUser, ua, bridge)
+                    val pageMeta = try {
+                        waaClient.fetchPageMetadata(account.authUser, ua, bridge)
+                    } catch (error: WaaFailure) {
+                        if ((error is WaaFailure.AuthRequired || error is WaaFailure.NotSignedIn) &&
+                            trySilentCookieRenewLocked(account, st, "后台保活检测到会话过期")
+                        ) {
+                            val refreshedAccount = state.account(account.id) ?: account
+                            waaClient.fetchPageMetadata(refreshedAccount.authUser, ua, bridge)
+                        } else {
+                            throw error
+                        }
+                    }
                     val existing = st.meta
                     if (existing != null) {
                         st.meta = existing.copy(apiKey = pageMeta.apiKey, fetchedAt = System.currentTimeMillis())
@@ -215,6 +261,81 @@ class DesktopChromeSigner(
         }
     }
 
+    private suspend fun probeAiStudioReachable(ua: String): PreflightResult = withContext(Dispatchers.IO) {
+        runCatching {
+            val req = Request.Builder()
+                .url("${Playground.ORIGIN}/")
+                .header("User-Agent", ua)
+                .header("Accept-Language", "en-US,en;q=0.9")
+                .build()
+            preflightHttp.newCall(req).execute().use { resp ->
+                val finalUrl = resp.request.url.toString()
+                val bodySnippet = runCatching {
+                    resp.peekBody(4096).string()
+                }.getOrDefault("")
+                classifyPreflightResponse(resp.code, finalUrl, bodySnippet)
+            }
+        }.getOrElse { err ->
+            PreflightResult(false, "前置网络探测失败（${err.message ?: err.javaClass.simpleName}），已跳过自动续期")
+        }
+    }
+
+    private suspend fun trySilentCookieRenewLocked(account: Account, st: AccountWaaState, reason: String): Boolean {
+        val current = state.account(account.id) ?: account
+        if (isEditing(current.id)) {
+            logs.log("KeepAlive", "[${current.label}] 正在手动登录中，跳过自动静默续期")
+            return false
+        }
+        val profileDir = dataDir.resolve("chrome-login-profiles").resolve(current.profileName)
+        if (!profileDir.isDirectory) {
+            return false
+        }
+        val now = System.currentTimeMillis()
+        val lastAt = lastAutoRenewAt[current.id] ?: 0L
+        if (now - lastAt < AUTO_RENEW_COOLDOWN_MS) {
+            val remainMin = ((AUTO_RENEW_COOLDOWN_MS - (now - lastAt) + 59_999L) / 60_000L).coerceAtLeast(1L)
+            logs.log("KeepAlive", "[${current.label}] 处于自动续期冷却期（剩余约 ${remainMin} 分钟），跳过重复刷新", LogLevel.WARN)
+            return false
+        }
+        // Record attempt time up front to enforce cooldown even if renewal fails.
+        lastAutoRenewAt[current.id] = now
+
+        val ua = st.shell?.userAgent ?: desktopFallbackUa()
+        val preflight = probeAiStudioReachable(ua)
+        if (!preflight.ok) {
+            logs.log("KeepAlive", "[${current.label}] ${preflight.reason}", LogLevel.WARN)
+            return false
+        }
+
+        val refreshedCookies = autoRenewGlobalMutex.withLock {
+            if (isEditing(current.id)) return@withLock emptyList()
+            runCatching {
+                HeadlessCookieRefresher.refreshCookies(profileDir, current.authUser, cdpHttp)
+            }.onFailure { err ->
+                logs.log("KeepAlive", "[${current.label}] 后台无头续期失败：${err.message}", LogLevel.WARN)
+            }.getOrDefault(emptyList())
+        }
+
+        if (refreshedCookies.none { it.name in AUTH_COOKIE_NAMES }) {
+            logs.log("KeepAlive", "[${current.label}] 后台静默续期未检测到核心鉴权 Cookie，保留原凭证并停止重试", LogLevel.WARN)
+            return false
+        }
+
+        state.updateAccount(current.id) { acc ->
+            acc.copy(
+                signedIn = true,
+                loginRequired = false,
+                cookieSource = AccountCookieSource.JAR,
+                storedCookies = refreshedCookies,
+            )
+        }
+        st.meta = null
+        st.scriptDigest = null
+        st.expiresAt = 0L
+        logs.log("KeepAlive", "[${current.label}] 后台静默续期成功（原因：$reason，已更新 ${refreshedCookies.size} 条 Cookie）")
+        return true
+    }
+
     private suspend fun ensureMetadataLocked(account: Account, st: AccountWaaState, forceReload: Boolean): CachedMeta {
         val cached = st.meta
         if (!forceReload && cached != null && System.currentTimeMillis() - cached.fetchedAt < 25 * 60_000L) {
@@ -225,7 +346,18 @@ class DesktopChromeSigner(
         val pageMeta = try {
             waaClient.fetchPageMetadata(account.authUser, ua, bridge)
         } catch (error: WaaFailure) {
-            throw mapWaaFailure(account, error)
+            if ((error is WaaFailure.AuthRequired || error is WaaFailure.NotSignedIn) &&
+                trySilentCookieRenewLocked(account, st, "元数据校验失效")
+            ) {
+                val refreshedAccount = state.account(account.id) ?: account
+                try {
+                    waaClient.fetchPageMetadata(refreshedAccount.authUser, ua, bridge)
+                } catch (retryError: WaaFailure) {
+                    throw mapWaaFailure(refreshedAccount, retryError)
+                }
+            } else {
+                throw mapWaaFailure(account, error)
+            }
         }
         val visitId = WaaProtocol.makeVisitToken()
         val headers = mutableMapOf<String, String>()
@@ -259,15 +391,39 @@ class DesktopChromeSigner(
     ) {
         val ua = shell.userAgent
         val bridge = cookieBridgeFor(account.id)
+        var activeMeta = meta
         val logging = try {
-            waaClient.fetchLoggingContext(meta.authUser, meta.apiKey, meta.visitId, ua, bridge)
+            waaClient.fetchLoggingContext(activeMeta.authUser, activeMeta.apiKey, activeMeta.visitId, ua, bridge)
         } catch (error: WaaFailure) {
-            throw mapWaaFailure(account, error)
+            if ((error is WaaFailure.AuthRequired || error is WaaFailure.NotSignedIn) &&
+                trySilentCookieRenewLocked(account, st, "WAA 初始化鉴权失效")
+            ) {
+                val refreshedAccount = state.account(account.id) ?: account
+                activeMeta = ensureMetadataLocked(refreshedAccount, st, forceReload = true)
+                try {
+                    waaClient.fetchLoggingContext(activeMeta.authUser, activeMeta.apiKey, activeMeta.visitId, ua, bridge)
+                } catch (retryError: WaaFailure) {
+                    throw mapWaaFailure(refreshedAccount, retryError)
+                }
+            } else {
+                throw mapWaaFailure(account, error)
+            }
         }
         val challenge = try {
-            waaClient.createChallenge(meta.authUser, null, ua, bridge)
+            waaClient.createChallenge(activeMeta.authUser, null, ua, bridge)
         } catch (error: WaaFailure) {
-            throw mapWaaFailure(account, error)
+            if ((error is WaaFailure.AuthRequired || error is WaaFailure.NotSignedIn) &&
+                trySilentCookieRenewLocked(account, st, "WAA 挑战鉴权失效")
+            ) {
+                val refreshedAccount = state.account(account.id) ?: account
+                try {
+                    waaClient.createChallenge(refreshedAccount.authUser, null, ua, bridge)
+                } catch (retryError: WaaFailure) {
+                    throw mapWaaFailure(refreshedAccount, retryError)
+                }
+            } else {
+                throw mapWaaFailure(account, error)
+            }
         }
         val interpreterSource = try {
             waaClient.loadInterpreter(challenge, ua, bridge, waaCache)
@@ -290,9 +446,9 @@ class DesktopChromeSigner(
             val acceptBody = pendingTerms.payloadJson(termsProof)
             try {
                 waaClient.submitAcceptTerms(
-                    authUser = meta.authUser,
-                    apiKey = meta.apiKey,
-                    visitId = meta.visitId,
+                    authUser = activeMeta.authUser,
+                    apiKey = activeMeta.apiKey,
+                    visitId = activeMeta.visitId,
                     bodyJson = acceptBody,
                     userAgent = ua,
                     cookieBridge = bridge,
@@ -304,10 +460,10 @@ class DesktopChromeSigner(
             }
         }
 
-        val nextHeaders = meta.templateHeaders.toMutableMap().apply {
+        val nextHeaders = activeMeta.templateHeaders.toMutableMap().apply {
             put("x-goog-ext-519733851-bin", logging.extensionHeader)
         }
-        st.meta = meta.copy(templateHeaders = nextHeaders)
+        st.meta = activeMeta.copy(templateHeaders = nextHeaders)
         st.scriptDigest = challenge.scriptDigest
         st.expiresAt = System.currentTimeMillis() + WaaProtocol.VM_LIFETIME_MS
         logs.log("WAA", "[${account.label}] PC 端 WAA 签名器已就绪（${challenge.scriptDigest.take(8)}）")
@@ -385,5 +541,7 @@ class DesktopChromeSigner(
         accounts.clear()
         cdpHttp.dispatcher.executorService.shutdown()
         cdpHttp.connectionPool.evictAll()
+        preflightHttp.dispatcher.executorService.shutdown()
+        preflightHttp.connectionPool.evictAll()
     }
 }

@@ -397,3 +397,69 @@ class InteractiveChromeLogin(
         }
     }
 }
+
+internal object HeadlessCookieRefresher {
+    suspend fun refreshCookies(
+        profileDir: File,
+        authUser: Int,
+        http: OkHttpClient,
+        settleMs: Long = 5_000L,
+    ): List<CookieSeed> = withContext(Dispatchers.IO) {
+        if (!profileDir.isDirectory) return@withContext emptyList()
+        val exe = ChromeLocator.findExecutable()
+            ?: throw GatewayFailure(503, "未找到 Chrome 或 Edge，无法执行后台静默续期。")
+        val port = ChromeLocator.pickFreePort()
+        val cmd = listOf(
+            exe.absolutePath,
+            "--headless=new",
+            "--remote-debugging-port=$port",
+            "--remote-allow-origins=*",
+            "--user-data-dir=${profileDir.absolutePath}",
+            "--no-first-run",
+            "--no-default-browser-check",
+            "--disable-gpu",
+            "--disable-extensions",
+            Playground.chatUrl(authUser),
+        )
+        val process = ProcessBuilder(cmd)
+            .redirectErrorStream(true)
+            .start()
+        try {
+            val browserWs = waitForBrowserWs(port, http)
+            // Wait for AI Studio page load and Google's RotateCookies cycle to complete.
+            delay(settleMs)
+            CdpSession(http, browserWs).use { cdp ->
+                cdp.awaitOpen()
+                val result = cdp.send("Storage.getCookies", timeoutMs = 15_000L)
+                val cookies = result["cookies"] as? JsonArray ?: JsonArray(emptyList())
+                ChromeLocator.cdpCookiesToSeeds(cookies)
+            }
+        } finally {
+            runCatching { process.destroy() }
+            val exited = runCatching { process.waitFor(2, TimeUnit.SECONDS) }.getOrDefault(false)
+            if (!exited) {
+                runCatching { process.destroyForcibly() }
+            }
+        }
+    }
+
+    private suspend fun waitForBrowserWs(port: Int, http: OkHttpClient): String {
+        val deadline = System.currentTimeMillis() + 15_000L
+        var lastError: Throwable? = null
+        while (System.currentTimeMillis() < deadline) {
+            try {
+                val resp = http.newCall(Request.Builder().url("http://127.0.0.1:$port/json/version").build()).execute()
+                val wsUrl = resp.use { r ->
+                    if (!r.isSuccessful) error("HTTP ${r.code}")
+                    val json = parseDesktopJson(r.body?.string().orEmpty()) as? JsonObject
+                    json?.get("webSocketDebuggerUrl").text
+                }
+                if (!wsUrl.isNullOrBlank()) return wsUrl
+            } catch (error: Throwable) {
+                lastError = error
+            }
+            delay(250)
+        }
+        throw GatewayFailure(502, "后台无头 Chrome 续期启动超时：${lastError?.message ?: "未知错误"}")
+    }
+}
