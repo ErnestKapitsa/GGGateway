@@ -40,6 +40,8 @@
 - **启停状态清晰化与地址栏重构**：顶部与概览页拆分明确的「启动网关 / 停止网关」按钮与状态徽章；地址栏按 **本机回环 / 局域网 / 移动热点 / 公网隧道** 独立分组展示并支持一键复制，自动过滤 VMware、Hyper-V、WSL、Docker、Tailscale、Clash/mihomo/sing-box TUN 等虚拟网卡，同时保留 Windows 移动热点地址。
 - **「请求与响应」抓包与导出**：支持网页端直接开关抓包与配置保留时长/容量上限，提供分类与关键词搜索、多轮上游请求切换查看，以及整条 JSON / 客户端请求 / 上游原始请求与响应 / 合并响应分项导出下载。
 - **Cloudflare Tunnel（CF 隧道）**：复刻安卓端内置纯 JVM 隧道能力，支持粘贴原始 Token 或整段 `cloudflared service install ...` 命令、自动补齐 API Key、配置连接数与保活选项、手动重连，并在概览页直接展示公网 HTTPS 接入地址。
+- **局域网 PC 遥控模式（Android 端内置）**：PC 端新增 UDP `18082` 自动发现应答服务，网页控制台支持 `?remote=1` 精简顶栏与原生剪贴板桥接；Android 端概览页新增「PC 遥控模式」入口，激活后切换专属青绿色遥控顶栏并隐藏手机本机内容，自动搜索局域网电脑（支持记住上次 IP 与手动输入），全屏内嵌 PC 控制台实时同步操作。
+- **分发与新手友好适配**：PC 启动脚本与构建默认开启 `-Djava.net.useSystemProxies=true`（兼容仅开系统代理未开 TUN 模式）与 `chcp 65001` 防乱码，支持通过 Windows 注册表自动识别非默认目录的 Chrome / Edge 并动态显示浏览器名称，端口被占用时给出清晰中文提示；便携包内附带 `放行局域网防火墙(右键管理员运行).bat` 一键放行脚本。
 
 ### 5. 云端自动打包与固定调试签名
 - **Android 自动打包**：`.github/workflows/android-build-apk.yml` 推送至 `main` 或手动触发即可运行 `:gateway:test` 并产出 `GGGateway-Android-Recovery-APK`（`app-debug.apk`）。调试包应用名为 **GG Gateway Dev**（`com.gggateway.app.dev`），与官方正式版数据隔离；内置固定调试密钥 `.github/debug.keystore`，签名保持不变，后续版本可直接覆盖安装并保留登录状态、API Key 与取回缓存。

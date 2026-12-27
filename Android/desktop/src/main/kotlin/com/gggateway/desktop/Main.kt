@@ -22,6 +22,7 @@ import kotlinx.coroutines.isActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import java.io.File
+import java.net.BindException
 import java.util.concurrent.CountDownLatch
 
 fun main(args: Array<String>) = runBlocking {
@@ -74,6 +75,12 @@ fun main(args: Array<String>) = runBlocking {
         tunnel = tunnel,
         logs = logs,
     )
+    val discovery = LanDiscoveryResponder(
+        uiPort = parsed.uiPort,
+        state = state,
+        gateway = gateway,
+        logs = logs,
+    )
 
     // Keep Cloudflare Tunnel lifecycle synchronized with gateway phase and settings.
     val tunnelSyncJob = scope.launch(Dispatchers.IO) {
@@ -103,8 +110,23 @@ fun main(args: Array<String>) = runBlocking {
         }
     }
 
-    gateway.start()
-    console.start()
+    try {
+        gateway.start()
+        console.start()
+        discovery.start()
+    } catch (err: Throwable) {
+        val isBind = err is BindException || err.cause is BindException || err.message.orEmpty().contains("Address already in use", ignoreCase = true)
+        if (isBind) {
+            System.err.println("\n[提示] 端口被占用，GGGateway PC 网页版可能已经在运行中。请直接打开浏览器访问 http://127.0.0.1:${parsed.uiPort} 。")
+        } else {
+            System.err.println("\n[启动失败] ${err.message}")
+        }
+        runCatching { discovery.close() }
+        runCatching { console.close() }
+        runCatching { gateway.stop() }
+        runCatching { signer.close() }
+        return@runBlocking
+    }
 
     val apiPort = gateway.boundPort ?: state.snapshot.config.port
     val uiUrl = "http://127.0.0.1:${parsed.uiPort}"
@@ -134,6 +156,7 @@ fun main(args: Array<String>) = runBlocking {
     Runtime.getRuntime().addShutdownHook(Thread {
         keepAliveJob.cancel()
         tunnelSyncJob.cancel()
+        runCatching { discovery.close() }
         runCatching { runBlocking { tunnel.stop() } }
         runCatching { runBlocking { gateway.stop() } }
         runCatching { console.close() }

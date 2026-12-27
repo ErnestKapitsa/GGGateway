@@ -11,6 +11,10 @@ kotlin {
 application {
     mainClass.set("com.gggateway.desktop.MainKt")
     applicationName = "gggateway-pc"
+    applicationDefaultJvmArgs = listOf(
+        "-Djava.net.useSystemProxies=true",
+        "-Dfile.encoding=UTF-8",
+    )
 }
 
 dependencies {

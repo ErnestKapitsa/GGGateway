@@ -51,15 +51,36 @@ jobs:
 
           $launcher = @'
           @echo off
+          chcp 65001 >nul
           setlocal
           cd /d "%~dp0"
           set "JAVA_HOME=%~dp0runtime"
           set "PATH=%JAVA_HOME%\bin;%PATH%"
+          set "JAVA_TOOL_OPTIONS=-Djava.net.useSystemProxies=true -Dfile.encoding=UTF-8"
           echo Starting GGGateway PC Web Edition...
           call "%~dp0bin\gggateway-pc.bat" %*
           pause
           '@
           Set-Content -Path (Join-Path $stage "启动GGGateway.bat") -Value $launcher -Encoding UTF8
+
+          $firewallScript = @'
+          @echo off
+          chcp 65001 >nul
+          echo 正在添加 GGGateway 局域网与手机遥控防火墙放行规则 (TCP 18080/18081, UDP 18082)...
+          netsh advfirewall firewall delete rule name="GGGateway PC LAN" >nul 2>&1
+          netsh advfirewall firewall delete rule name="GGGateway PC Discovery" >nul 2>&1
+          netsh advfirewall firewall add rule name="GGGateway PC LAN" dir=in action=allow protocol=TCP localport=18080,18081 profile=private,public
+          netsh advfirewall firewall add rule name="GGGateway PC Discovery" dir=in action=allow protocol=UDP localport=18082 profile=private,public
+          if %errorlevel% equ 0 (
+            echo.
+            echo [完成] 防火墙放行规则已永久添加，重启电脑后依然生效。
+          ) else (
+            echo.
+            echo [失败] 请右键本脚本，选择「以管理员身份运行」。
+          )
+          pause
+          '@
+          Set-Content -Path (Join-Path $stage "放行局域网防火墙(右键管理员运行).bat") -Value $firewallScript -Encoding UTF8
 
       - name: Upload Windows PC Web artifact
         uses: actions/upload-artifact@v4

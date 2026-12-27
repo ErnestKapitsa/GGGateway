@@ -49,7 +49,49 @@ object ChromeLocator {
             "/usr/bin/chromium",
             "/usr/bin/chromium-browser",
         )
-        return candidates.asSequence().map(::File).firstOrNull { it.isFile }
+        val direct = candidates.asSequence().map(::File).firstOrNull { it.isFile }
+        if (direct != null) return direct
+        if (System.getProperty("os.name").orEmpty().lowercase().contains("win")) {
+            return findWindowsRegistryBrowser("chrome.exe") ?: findWindowsRegistryBrowser("msedge.exe")
+        }
+        return null
+    }
+
+    fun browserDisplayName(exe: File?): String {
+        val name = exe?.name?.lowercase().orEmpty()
+        return when {
+            "msedge" in name || "edge" in name -> "Microsoft Edge"
+            "chrome" in name -> "Google Chrome"
+            "chromium" in name -> "Chromium"
+            name.isNotEmpty() -> exe?.nameWithoutExtension ?: "浏览器"
+            else -> "Chrome / Edge"
+        }
+    }
+
+    private fun findWindowsRegistryBrowser(exeName: String): File? {
+        val keys = listOf(
+            "HKLM\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$exeName",
+            "HKCU\\SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\$exeName",
+        )
+        for (key in keys) {
+            val path = runCatching {
+                val proc = ProcessBuilder("reg", "query", key, "/ve")
+                    .redirectErrorStream(true)
+                    .start()
+                val out = proc.inputStream.bufferedReader().use { it.readText() }
+                proc.waitFor(2, TimeUnit.SECONDS)
+                out.lineSequence()
+                    .firstOrNull { it.contains("REG_SZ", ignoreCase = true) }
+                    ?.substringAfter("REG_SZ")
+                    ?.trim()
+                    ?.trim('"')
+            }.getOrNull()
+            if (!path.isNullOrBlank()) {
+                val f = File(path)
+                if (f.isFile) return f
+            }
+        }
+        return null
     }
 
     fun pickFreePort(): Int = ServerSocket(0).use { it.localPort }

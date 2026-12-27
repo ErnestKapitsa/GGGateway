@@ -46,6 +46,7 @@ import kotlinx.serialization.json.JsonObject
 import java.io.Closeable
 import java.io.StringWriter
 import java.net.Inet4Address
+import java.net.InetAddress
 import java.net.NetworkInterface
 import java.util.Locale
 
@@ -163,6 +164,26 @@ internal object NetworkAddressClassifier {
             group = "lan",
         )
     }
+
+    fun detectAll(): List<NetworkEndpoint> = runCatching {
+        val seen = LinkedHashMap<String, NetworkEndpoint>()
+        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
+            .filter { it.isUp && !it.isLoopback }
+            .forEach { iface ->
+                val ifaceName = iface.name.orEmpty()
+                val displayName = iface.displayName.orEmpty()
+                iface.inetAddresses.toList()
+                    .filterIsInstance<Inet4Address>()
+                    .forEach { addr ->
+                        val ip = addr.hostAddress.orEmpty()
+                        val ep = classify(ip, ifaceName, displayName)
+                        if (ep != null && !seen.containsKey(ep.ip)) {
+                            seen[ep.ip] = ep
+                        }
+                    }
+            }
+        seen.values.toList()
+    }.getOrDefault(emptyList())
 
     private fun matchesAdapterKeyword(combined: String, keyword: String): Boolean {
         if (keyword.length <= 3 && keyword.all { it.isLetter() }) {
@@ -536,8 +557,11 @@ class WebConsoleServer(
     private fun buildStatusJson(): JsonObject {
         val cfg = state.snapshot.config
         val port = gateway.boundPort ?: cfg.port
-        val chrome = ChromeLocator.findExecutable()?.absolutePath.orEmpty()
-        val endpoints = detectNetworkEndpoints()
+        val browserExe = ChromeLocator.findExecutable()
+        val chrome = browserExe?.absolutePath.orEmpty()
+        val browserName = ChromeLocator.browserDisplayName(browserExe)
+        val hostName = runCatching { InetAddress.getLocalHost().hostName }.getOrDefault("Windows PC")
+        val endpoints = NetworkAddressClassifier.detectAll()
         val lanEndpoints = endpoints.filter { it.group == "lan" }
         val hotspotEndpoints = endpoints.filter { it.group == "hotspot" }
         val tunnelStatus = tunnel.status.value
@@ -597,6 +621,8 @@ class WebConsoleServer(
                 "activeConnections" to value(tunnelStatus.activeConnections),
                 "targetConnections" to value(tunnelStatus.targetConnections),
             ),
+            "hostName" to value(hostName),
+            "browserName" to value(browserName),
             "chromeDetected" to value(chrome.isNotEmpty()),
             "chromePath" to value(chrome),
             "accountCount" to value(state.snapshot.accounts.size),
@@ -614,25 +640,7 @@ class WebConsoleServer(
         "uiUrl" to value("http://${ep.ip}:$uiPort"),
     )
 
-    private fun detectNetworkEndpoints(): List<NetworkEndpoint> = runCatching {
-        val seen = LinkedHashMap<String, NetworkEndpoint>()
-        NetworkInterface.getNetworkInterfaces()?.toList().orEmpty()
-            .filter { it.isUp && !it.isLoopback }
-            .forEach { iface ->
-                val ifaceName = iface.name.orEmpty()
-                val displayName = iface.displayName.orEmpty()
-                iface.inetAddresses.toList()
-                    .filterIsInstance<Inet4Address>()
-                    .forEach { addr ->
-                        val ip = addr.hostAddress.orEmpty()
-                        val ep = NetworkAddressClassifier.classify(ip, ifaceName, displayName)
-                        if (ep != null && !seen.containsKey(ep.ip)) {
-                            seen[ep.ip] = ep
-                        }
-                    }
-            }
-        seen.values.toList()
-    }.getOrDefault(emptyList())
+
 
     private fun maskTunnelToken(token: String): String {
         val clean = token.trim()

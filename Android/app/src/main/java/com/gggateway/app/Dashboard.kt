@@ -211,6 +211,41 @@ internal fun Dashboard(runtime: BridgeRuntime, nav: BridgeNavigation, phase: Gat
             item(key = OVERVIEW_HEADER) {
                 OverviewHeader(serviceStatus, startedAt, version, collapsed)
             }
+            item(key = "pc_remote_entry") {
+                Surface(
+                    onClick = { nav.pcRemoteMode = true },
+                    shape = RoundedCornerShape(14.dp),
+                    color = androidx.compose.ui.graphics.Color(0xFF0F766E).copy(alpha = 0.12f),
+                    border = BorderStroke(1.dp, androidx.compose.ui.graphics.Color(0xFF0F766E).copy(alpha = 0.45f)),
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Row(
+                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 11.dp),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.SpaceBetween,
+                    ) {
+                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Text(
+                                text = "PC 遥控模式",
+                                style = MaterialTheme.typography.titleSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = androidx.compose.ui.graphics.Color(0xFF0F766E),
+                            )
+                            Text(
+                                text = "自动发现局域网电脑并隐藏本机界面",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        Text(
+                            text = "进入 →",
+                            style = MaterialTheme.typography.labelLarge,
+                            fontWeight = FontWeight.SemiBold,
+                            color = androidx.compose.ui.graphics.Color(0xFF0F766E),
+                        )
+                    }
+                }
+            }
             storageFailure?.let { notice ->
                 item {
                     DashboardNotice("本地存储不可用", notice, MaterialTheme.colorScheme.error) {

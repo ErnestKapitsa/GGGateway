@@ -213,6 +213,7 @@ internal class BridgeNavigation {
     var quotaEditCanSave by mutableStateOf(false)
     var quotaEditSave by mutableStateOf<(() -> Unit)?>(null)
     var captureExport by mutableStateOf<CaptureExport?>(null)
+    var pcRemoteMode by mutableStateOf(false)
     var pendingRelogin by mutableStateOf<Page.Login?>(null)
         private set
     private var onExit: (Page) -> Unit = {}
@@ -409,7 +410,12 @@ private fun BridgeApp(runtime: BridgeRuntime, nav: BridgeNavigation) {
     BackHandler(nav.page != null || nav.sorting) { requestBack(systemBack = true) }
     MaterialTheme(colorScheme = colors) {
         CompositionLocalProvider(LocalToast provides toast) {
-            Scaffold(
+            if (nav.pcRemoteMode) {
+                Box(Modifier.fillMaxSize()) {
+                    PcRemoteOverlayScreen(onExit = { nav.pcRemoteMode = false })
+                    SnackbarHost(snackbar, modifier = Modifier.align(Alignment.BottomCenter))
+                }
+            } else Scaffold(
                 contentWindowInsets = if (showingDashboard) {
                     ScaffoldDefaults.contentWindowInsets.only(WindowInsetsSides.Horizontal + WindowInsetsSides.Bottom)
                 } else ScaffoldDefaults.contentWindowInsets,
